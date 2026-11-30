@@ -1,0 +1,5 @@
+model: qwen4-max
+max_output_tokens: 16384
+prompt: prompts/extract_priors.md
+batch_size: 48
+max_images: 8

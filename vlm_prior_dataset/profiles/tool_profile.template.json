@@ -1,0 +1,57 @@
+{
+  "profile_id": "tool_v1",
+  "tool_id": "tool_instance",
+  "tool_family": "hand_tool",
+  "tool_subfamily": "task_dependent",
+  "task_family": "impact",
+  "graspable_part": {
+    "name": "graspable_part",
+    "type": "elongated_handle",
+    "model_geom": "MODEL_GRASPABLE_GEOM",
+    "axis_local": [1, 0, 0],
+    "segment_start_semantic": "functional_end",
+    "segment_end_semantic": "free_end",
+    "segment_boundary_rule": "adapter_provided_model_geometry",
+    "depth_reference": "graspable_width_m"
+  },
+  "functional_part": {
+    "name": "functional_part",
+    "type": "task_dependent",
+    "model_geom": "MODEL_FUNCTIONAL_GEOM",
+    "task_load_axis_local": [0, 0, 1]
+  },
+  "tool_frame": {
+    "origin_body_local_m": [0, 0, 0],
+    "graspable_axis_local": [1, 0, 0],
+    "task_load_axis_local": [0, 0, 1],
+    "y_axis_definition": "z_cross_x"
+  },
+  "bank_fields": {
+    "tool_pos": "TOOL_POSITION_FIELD",
+    "tool_quat": "TOOL_QUATERNION_WXYZ_FIELD",
+    "support_pos": "SUPPORT_POSITION_FIELD",
+    "support_quat": "SUPPORT_QUATERNION_WXYZ_FIELD",
+    "graspable_size": "GRASPABLE_SIZE_FIELD"
+  },
+  "model_fields": {
+    "tool_body": "MODEL_TOOL_BODY",
+    "graspable_geom": "MODEL_GRASPABLE_GEOM",
+    "functional_geom": "MODEL_FUNCTIONAL_GEOM"
+  },
+  "support_frame": {
+    "model_body": "MODEL_SUPPORT_BODY",
+    "model_geoms": ["MODEL_SUPPORT_GEOM"],
+    "normal_local": [0, 0, 1],
+    "normal_semantic": "adapter_defined_reference_surface"
+  },
+  "gripper_profile": {
+    "id": "GRIPPER_PROFILE_ID",
+    "model_xml": "GRIPPER_XML_PATH",
+    "contact_sites": ["CONTACT_SITE_1", "CONTACT_SITE_2"],
+    "approach_axis_mount_local": [0, 0, 1],
+    "closing_axis_mount_local": [0, 1, 0],
+    "closing_axis_source": "adapter_provided_contact_geometry",
+    "aperture_source": "adapter_provided_maximum_open_geometry",
+    "candidate_extra_depth_m": 0.03
+  }
+}
