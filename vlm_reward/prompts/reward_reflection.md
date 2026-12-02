@@ -1,13 +1,16 @@
 # 根据当前 Teacher 的物理反馈修正锤击奖励
 
-任务是在一次抓姿决策后沿固定轨迹完成三次锤击和卸载。结合原始人手照片、`mapping_latent` 中的 `hand_grasp` 关键点和 `contact_prior` 的接触区域、热点及角度覆盖，以及 `gripper` 的欠驱动二指结构、接触部位、弹簧和耦合关系，判断当前抓取如何完成这项任务。参考 `current_recipe` 中正在使用的奖励、机器人适配先验 `mapping_prior` 和上一轮的修改理由 `rationale`。
+任务是在一次抓姿决策后沿固定轨迹完成三次锤击和卸载。仿生评价和任务评价已由本地代码独立计算，本次请求结合两类反馈生成一份下一轮奖励配方。参考 `current_recipe` 中正在使用的奖励和上一轮的修改理由 `rationale`；理由中的历史描述不作为本轮指标观测。
 
-先读 `metrics_summary` 的均值、中位数和 p90。再用 `frame_index` 的 `episode` 在 `episode_metrics` 各数组中定位同一回合，结合试次结果与图像诊断。图像依照索引顺序附在人手照片之后。`closure_end` 展示闭合后的接触、包络和承托，`lift_end` 展示抬升后的接触位置、方向和稳定性，`swing_start` 展示挥击前持有和相对位姿，`swing_end` 展示挥击后的抓持状态。判断应同时基于数值和多个阶段的图像。
+`bionic` 和 `task` 分别包含本类指标的 `metrics_summary`（均值、中位数、p90）、`episode_metrics` 和 `frame_index`。用索引的 `episode` 定位同一回合；`scene_id`、`candidate_id` 仅用于关联。两类共用机器人阶段图像、当前配方和可用指标及公式目录。图像依照索引顺序附在人手照片之后，四阶段为 `closure_end`、`lift_end`、`swing_start`、`swing_end`。
 
-- 用 `capture`、`wrap`、`seat_closure`、`seat_lift`、`seat_before_swing` 判断接触、包络和承托。若接触位置符合先验但包络不足，考虑调整 `wrap` 的权重或公式。若包络较好但承托不足，结合三个阶段的承托值和图像调整现有抓取奖励。
-- 用 `grasp_u_rl`、`grasp_axis_cos2`、`prior_region` 和 `prior_axis` 判断抓取区域与闭合方向是否适合夹爪和任务。若有效区域偏离人手先验，调整 recipe 的 `u_mean_RL`、正的 `u_sigma_RL` 或工具坐标系中的单位向量 `closing_axis_O`。原始 `contact_prior` 保持固定。若先验匹配较好但完整敲击失败，检查几何辅助奖励是否占比过高。
-- 用 `hold_fraction`、`stability`、`translation_drift`、`rotation_drift` 和 `drop` 判断持有与滑移。挥击前漂移较大时，可调整 `stability` 或使用 `hold_drift`。
-- `task_success` 表示三次有效命中且卸载前仍持有。`valid_strike` 表示至少一次有效命中。结合 `hit_progress` 和各次 `strike_force_*` 判断失败发生在哪次击打。若持有稳定但敲击力不足，可调整 `force_mean_min` 的权重或参数。若击打成功后难以恢复持有，考虑调整 `recovery_hold`。
+- 仿生评价只使用 `grasp_axis_cos2`、`prior_region`、`prior_axis`、`orientation` 四项指标。结合原始人手照片和 `bionic.mapping_latent` 中的人手关键点、接触先验、机器人适配抓姿、夹爪结构与几何、工具坐标和尺寸，以及 `bionic.mapping_prior` 理解抓持关系。`orientation` 是机器人几何偏好；位置和方向匹配分相对于当轮配方先验。可以调整机器人适配先验，原始 `contact_prior` 保持固定。
+- 任务评价只使用 `stability`、`task_success`、`mean_force` 三项指标。分别判断挥击前相对抓持稳定性、三次有效命中且终局仍持有、三击窗口平均力度。`mean_force` 包含未命中击次的零值，不能据此分辨具体哪一击失败。
+- `evaluation.bionic.objectives` 为四项指标各自的回合均值，`evaluation.bionic.score` 为四者的等权平均。任务先逐回合计算 `mean_force / (mean_force + 10N)`，再求均值；`evaluation.task.score = 0.1 × mean(stability) + 0.5 × mean(task_success) + 0.4 × mean(mean_force / (mean_force + 10N))`。
+- 综合分 `evaluation.combined_score = 0.3 × evaluation.bionic.score + 0.7 × evaluation.task.score`。分数由代码确定，不重新评分，不从照片、图像或未提供的指标额外加分。
+- `evaluation.history` 记录历轮目标和分数。`evaluation.pareto_fronts.bionic`、`task` 分别为四维仿生目标、三维任务目标的非支配阶段；`joint` 为二维仿生分、任务分的非支配阶段。所有目标越大越好，另一阶段全部不低且至少一项更高时才构成支配。`preferred_version` 为综合分最高的阶段，同分取最早阶段，仅用于反思参考，续训沿外循环现有的 checkpoint 选择执行。结合历史取舍修正奖励，不能把帕累托前沿等同于单项最高分。
+
+数值判断限于上述七项反馈和已有评分。可用目录说明奖励能力，不代表已观测到目录内其他指标；不推断未提供的接触分、掉落率、漂移量或各次击打力度。
 
 输出一份完整的下一轮配方，包含 `terms`、`mapping_prior` 和不超过 300 字符的中文 `rationale`。理由只概括当前反馈中的主要现象和关键调整依据，不逐项展开或复述输入。可以增删已有奖励项、调整权重、切换已有公式、调整公式参数或调整机器人适配先验。若当前反馈没有明显问题，输出一份等价配方。
 

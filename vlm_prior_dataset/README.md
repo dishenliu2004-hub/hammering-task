@@ -67,9 +67,24 @@ Profile 必须定义工具实例与类别、任务族、可抓取区域和功能
 `grasp_region_s` 是该规划中心沿可抓取段的投影并截断到 [0,1]，
 `features.grasp_region_s_unclipped` 保留区间外投影。规划位置和闭合轴均不冒充实际接触位置或接触轴。
 
-`prior_knowledge.jsonl` 每行一条先验，包含知识层级、观察规律、物理机制解释、迁移假设、
-适用条件、限制、抓取策略、支持和反例 ID、逐条统计、证据工具及检索特征。
-VLM 只生成解释和证据引用；Python 按该条支持案例重新计算统计，写入验证与迁移状态。
+`prior_knowledge.jsonl` 每行一条先验。VLM 每批只输出 0–3 条最有价值、彼此不同的知识，
+合并同批次内的重复规律；没有可提炼规律时输出空数组。精简后的 VLM 字段为：
+
+| 字段 | 内容 |
+|---|---|
+| `knowledge_level` | 知识层级 |
+| `observed_pattern` | 一句话观察，不超过 80 字 |
+| `grasp_strategy` | 一句话操作原则及改善目标，不超过 120 字，类型为字符串 |
+| `applicability` | 工具特征、场景及适用条件，最多 3 项 |
+| `limitations` | 关键例外、证据限制及迁移边界，最多 2 项 |
+| `supporting_episode_ids` | 该规律的支持案例 ID |
+| `counterexample_episode_ids` | 该规律的反例 ID |
+
+正文默认使用中文，不展开物理机制、迁移论述和固定五项策略，不复述案例编号或统计清单；
+证据 ID 保留完整。Python 从支持案例写入 `task_family`，计算逐条统计、证据工具和检索特征，
+并写入验证与迁移状态及生成信息。
+新先验及知识清单使用版本 `2.0`，Episode 和采集清单仍为 `1.0`；历史先验保持原样，
+检索器可以读取新旧格式及混合记录。当前仅合并批内重复，不做跨批次去重。
 `stable_grasp_rate` 直接采用现有 `grasp_before_swing`，不定义新的稳定阈值。
 
 层级为 `tool_instance`、`tool_family`、`shared_geometry`。
@@ -78,7 +93,7 @@ VLM 只生成解释和证据引用；Python 按该条支持案例重新计算统
 本模块不执行独立的跨工具验证，因此不会产生 `cross_tool_validated` 或 `transfer_status=validated`。
 
 同一输出目录再次采集时，用新的采集批次 ID 追加 Episode 和图像，不覆盖历史经验。
-再次提取时，以 `knowledge_manifest.json` 中尚未分析的 Episode 为新数据，
+再次提取时，在所选场景内，以 `knowledge_manifest.json` 中尚未分析的 Episode 为新数据，
 加入同组历史代表案例作对照，追加先验；历史对照最多占半个批次，覆盖不同工具和结果类别。
 `manifest.json` 汇总采集历史，`knowledge_manifest.json` 汇总知识来源和覆盖范围。
 生成的数据放在 `weight/hammer_rl/vlm_prior_dataset/<run_id>/`，不放入本代码目录。
@@ -94,9 +109,9 @@ export MPLBACKEND=Agg
 
 python -m vlm_prior_dataset.collect \
   --data-file weight/hammer_rl/reset_bank_v1_256.npz \
-  --checkpoint weight/hammer_rl/runs/teacher/teacher_02_human/model_best.pt \
-  --split train --selection all --episodes 0 --num-envs 16 --device cuda:0 \
-  --output-dir weight/hammer_rl/vlm_prior_dataset/hammer_run_001
+  --checkpoint weight/hammer_rl/runs/teacher/teacher_01_human/model_best.pt \
+  --split train --selection all --episodes 0 --num-envs 256 --device cuda:0 \
+  --output-dir data/prior_dataset/test_001
 ```
 
 采集沿用 checkpoint 旁 `run_config.json` 中的实际训练阶段、增重和奖励配方；
@@ -107,16 +122,50 @@ python -m vlm_prior_dataset.collect \
 复用 `export_scene_context()` 保存初始 RGB、米单位深度和物理上下文。
 不存在的结果类别不生成案例。
 
+配置API KEY
+
+```bash
+cd /home/ubuntu20/CodeMujoco/hammering-task
+conda activate hammer
+export MUJOCO_GL=osmesa
+export MPLBACKEND=Agg
+```
+
+```bash
+{
+  read -r -p '请输入 VLM API 基地址：' OPENAI_BASE_URL
+  read -r -s -p '请输入 VLM API Key：' OPENAI_API_KEY
+  printf '\n'
+  export OPENAI_BASE_URL OPENAI_API_KEY
+}
+```
+
 ```bash
 python -m vlm_prior_dataset.extract \
-  --input-dir weight/hammer_rl/vlm_prior_dataset/hammer_run_001 \
+  --input-dir data/prior_dataset/test_001 \
   --config vlm_prior_dataset/configs/prior.yaml
 ```
 
 使用与现有 `vlm_reward` 相同的 OpenAI 环境变量及模型服务配置。
-默认每次最多 48 个 Episode、8 张图；不发送 reset bank 或点云。
+默认每次最多 64 个 Episode、8 张图；不发送 reset bank 或点云。
 按任务族、夹爪、可抓取区域类型、工具类别、归一化几何及场景角度分组，工具实例 ID 不参与分组。
+每组复用代表案例排序，按 `(source.data_file, scene.scene_id)` 选取前 4 个不同场景，
+保留所选场景的全部候选记录。当前训练数据分为六组，共提炼 24 个场景、768 条记录。
+JSONL 沿用完整读取与分组方式；发送给 VLM 的记录、统计及知识清单覆盖信息使用抽样结果。
 深度伪彩图复用现有 RGBD 工具，并随图片传入真实色标范围。VLM 请求使用严格 JSON Schema。
+
+发送前仅精简请求副本，本地 Episode 和知识输出格式保持不变：
+
+- `profiles` 按 Profile ID 共享工具身份、部位类型、夹爪、工具轴、抓取段端点语义和候选额外深度，
+  不发送模型名称、文件路径和 bank 映射。
+- `scenes` 按 `(collection_id, data_file, scene_id, profile_id)` 区分，共享阶段、划分、几何与三个归一化
+  几何特征、工具相对支撑位姿和支撑几何；请求不包含上述来源键、世界位姿或相机参数。
+- 每条记录保留完整 `episode_id` 和 `scene_ref`（`scenes` 的零起始索引），以及 AnyGrasp 深度、宽度、分数，
+  抓取区域及未截断投影、工具系接近与闭合轴、平移与旋转残差、归一化深度修正、功能端距离。
+  不发送候选矩阵、seed／最终／预抓完整位姿、Actor 原始动作和规划 TCP 坐标。
+- `outcome` 完整保留一次；请求统计删除与平铺字段重复的深度和区域汇总对象；图像证据省略文件路径，
+  保留案例、序号、类型、阶段和深度色标。
+- 请求中的浮点数统一为 6 位有效数字，保留小量级惯量的数量级；本地统计、检索和落盘仍使用原始精度。
 
 检索查询示例，保存为 `weight/hammer_rl/vlm_prior_dataset/wrench_query.json`：
 

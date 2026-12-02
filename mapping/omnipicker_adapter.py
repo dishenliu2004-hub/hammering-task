@@ -42,6 +42,8 @@ def gripper_skeleton(data):
         loops.extend(((0, loop_joint), (loop_joint, loop_end), (loop_end, third)))
         tips[site] = tip
     local_points = (np.asarray(points) - base.xpos) @ base.xmat.reshape(3, 3)
+    # 两指之间的基座前端支撑面中心，坐标单位为 m。
+    local_points[0] = (0.0, 0.0, 0.0835)
     return local_points, links, loops, tips
 
 

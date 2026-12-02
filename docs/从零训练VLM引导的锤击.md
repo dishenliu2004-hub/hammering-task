@@ -55,7 +55,7 @@ env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
   --hand-image "$hand_image" --data-file "$bank" \
   --description "保持三次有效命中和终局持有，尽可能提高每一击的平均力" \
   --num-envs 2048 \
-  --total-iterations 800 --max-iterations 1000 \
+  --total-iterations 900 --max-iterations 1000 \
   --output-dir "$run_dir"
 ```
 

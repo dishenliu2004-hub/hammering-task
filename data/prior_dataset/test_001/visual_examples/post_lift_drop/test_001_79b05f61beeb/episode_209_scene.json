@@ -1,0 +1,72 @@
+{
+  "task_id": "hammer",
+  "profile_id": "default",
+  "scene_id": 76,
+  "data_file": "/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/reset_bank_v1_256.npz",
+  "rgb": "episode_209_scene.rgb.png",
+  "depth": "episode_209_scene.depth.npy",
+  "depth_unit": "m",
+  "depth_invalid": 0,
+  "width": 160,
+  "height": 120,
+  "rgb_width": 1280,
+  "rgb_height": 960,
+  "rgb_intrinsics": [
+    1158.8225099390856,
+    1158.8225099390856,
+    639.5,
+    479.5
+  ],
+  "camera_frame": "optical: x right, y down, z forward",
+  "camera_pos": [
+    0.0,
+    -0.7,
+    0.7
+  ],
+  "camera_quat": [
+    -0.4617486164108694,
+    0.8870108315249865,
+    0.0,
+    0.0
+  ],
+  "intrinsics": [
+    144.8528137423857,
+    144.8528137423857,
+    79.9375,
+    59.9375
+  ],
+  "physics": {
+    "handle_size": [
+      0.02384429049016362,
+      0.04906288679816783
+    ],
+    "tool_mass_kg": 0.253442,
+    "tool_inertia_kg_m2": [
+      0.00349644,
+      0.00345287,
+      8.947e-05
+    ],
+    "handle_friction": [
+      1.0,
+      0.5,
+      0.01
+    ],
+    "tool_pos": [
+      0.28833632387380675,
+      0.2975930937795112,
+      0.3773077337805253
+    ],
+    "tool_quat_wxyz": [
+      -2.8361907717665974e-05,
+      0.7070810246611091,
+      -0.00011799534503710574,
+      0.7071325263604386
+    ],
+    "target_pos": [
+      2.3148883907651842e-06,
+      0.09999860918335308,
+      0.09975173991611525
+    ],
+    "trajectory": "single 6D grasp, lift, fixed three-strike trajectory, unload"
+  }
+}

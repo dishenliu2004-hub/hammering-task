@@ -178,6 +178,7 @@ def main():
     parser.add_argument("--reward-recipe-override", type=Path, help="本次续训采用的配方")
     parser.add_argument("--num-envs", type=int, default=128)
     parser.add_argument("--max-iterations", type=int, default=5000, help="本次追加的 update 数")
+    parser.add_argument("--start-iteration", type=int, help="本次训练的起始 update 编号")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path)
@@ -259,6 +260,8 @@ def main():
             runner.alg.actor.load_state_dict(checkpoint[actor_key], strict=True)
             if "critic_state_dict" in checkpoint:
                 runner.alg.critic.load_state_dict(checkpoint["critic_state_dict"], strict=True)
+        if args.start_iteration is not None:
+            runner.current_learning_iteration = args.start_iteration
         env.bind_algorithm(runner.alg)
         _enable_best_checkpoint(runner, args.stage, run_dir, recipe_changed=recipe_changed)
         runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=False)

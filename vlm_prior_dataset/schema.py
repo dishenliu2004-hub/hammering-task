@@ -1,6 +1,7 @@
 """数据字段契约和 Responses Structured Outputs；不增加运行时校验层。"""
 
 SCHEMA_VERSION = "1.0"
+PRIOR_SCHEMA_VERSION = "2.0"
 
 
 def object_schema(**properties):
@@ -20,9 +21,6 @@ STRING = {"type": "string"}
 VECTOR = array_schema(NUMBER, 3)
 POSE = object_schema(position_m=VECTOR, quaternion_xyzw=array_schema(NUMBER, 4))
 INTEGER = {"type": "integer"}
-STRATEGY = object_schema(**{name: STRING for name in (
-    "approach_direction_rule", "grasp_region_rule", "depth_adjustment_rule",
-    "rotation_adjustment_rule", "candidate_selection_rule")})
 
 # 物理结果完整保留，统一字段只对有单位的漂移和敲击力加上单位。
 OUTCOME_FIELDS = (
@@ -66,28 +64,24 @@ EPISODE_SCHEMA = object_schema(
 
 
 def extraction_schema(episode_ids=None):
-    """VLM 只生成解释和证据引用；统计、检索特征及验证状态由 Python 写入。"""
+    """VLM 每批最多生成三条精简先验；统计、检索特征及验证状态由 Python 写入。"""
     reference = STRING if episode_ids is None else dict(type="string", enum=episode_ids)
     prior = object_schema(
         knowledge_level=dict(type="string", enum=["tool_instance", "tool_family", "shared_geometry"]),
-        task_family=STRING,
-        required_tool_features=array_schema(STRING),
-        scene_conditions=array_schema(STRING),
-        grasp_strategy=STRATEGY,
         observed_pattern=STRING,
-        physical_mechanism=STRING,
-        transfer_hypothesis=STRING,
+        grasp_strategy=STRING,
         applicability=array_schema(STRING),
         limitations=array_schema(STRING),
         supporting_episode_ids=dict(type="array", minItems=1, items=reference),
         counterexample_episode_ids=dict(type="array", items=reference),
     )
-    return object_schema(priors=array_schema(prior))
+    return object_schema(priors=dict(type="array", maxItems=3, items=prior))
 
 
 PRIOR_SCHEMA = object_schema(
     **extraction_schema()["properties"]["priors"]["items"]["properties"],
-    schema_version=STRING, prior_id=STRING, transfer_status=STRING, validation_status=STRING,
+    schema_version=STRING, prior_id=STRING, task_family=STRING,
+    transfer_status=STRING, validation_status=STRING,
     statistics={"type": "object"}, evidence_tool_ids=array_schema(STRING),
     retrieval_features={"type": "object"}, generation={"type": "object"},
 )

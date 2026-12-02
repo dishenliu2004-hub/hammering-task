@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "run_id": "test_001",
+  "checkpoint": "/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/runs/teacher/teacher_01_human/model_best.pt",
+  "data_file": "/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/reset_bank_v1_256.npz",
+  "split": "train",
+  "tool_profile_id": "hammer_v1",
+  "tool_id": "hammer",
+  "tool_family": "hand_tool",
+  "task_family": "impact",
+  "episode_count": 6560,
+  "scene_count": 205,
+  "candidate_count": 6560,
+  "visual_example_count": 8,
+  "collections": [
+    {
+      "collection_id": "test_001_79b05f61beeb",
+      "checkpoint": "/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/runs/teacher/teacher_01_human/model_best.pt",
+      "data_file": "/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/reset_bank_v1_256.npz",
+      "split": "train"
+    }
+  ]
+}
