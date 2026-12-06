@@ -31,10 +31,10 @@ def main():
     output_dir = args.output_dir or args.checkpoint.parent / f"calibration_{args.checkpoint.stem}"
     output_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
-    actor, critic = load_models(args.checkpoint, args.device)
+    actor, critic = load_models(args.checkpoint, args.device, with_critic=True)
     actor.requires_grad_(False)
     cfg = make_env_cfg(config["hammer_head_extra_mass"], data_file=data_file,
-        stage=config["stage"], num_envs=args.num_envs, split="train", seed=args.seed, training=False,
+        num_envs=args.num_envs, split="train", seed=args.seed, training=False,
         reward_recipe=config.get("reward_recipe"))
     env = HammerCollectionEnv(cfg, device=args.device)
     try:

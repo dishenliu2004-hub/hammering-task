@@ -1,4 +1,4 @@
-"""离线按教师 v1 接触几何采样稳定位姿，缓存场景初态、视觉观测及 AnyGrasp 候选。"""
+"""离线按 v1 接触几何采样稳定位姿，缓存场景初态、视觉观测及 AnyGrasp 候选。"""
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor

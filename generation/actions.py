@@ -91,15 +91,25 @@ class GraspResidualActionCfg(ActionTermCfg):
         return GraspResidualAction(self, env)
 
 
-def refine_pose(seed_pos, seed_quat, actions, cfg):
-    """训练动作项和候选推理共用的局部残差合成。"""
+def local_residual(actions, cfg):
+    """候选局部坐标系中的平移（米）和轴角（弧度）。"""
     delta = torch.tanh(actions)
+    return torch.cat((delta[..., :3] * cfg.position_scale, delta[..., 3:] * cfg.rotation_scale), dim=-1)
+
+
+def apply_local_residual(seed_pos, seed_quat, delta):
+    """将米和弧度表示的局部残差施加到候选抓姿。"""
     identity = torch.zeros_like(seed_quat)
     identity[:, 0] = 1
-    final_pos = seed_pos + quat_apply(seed_quat, delta[:, :3] * cfg.position_scale)
-    local_rotation = quat_box_plus(identity, delta[:, 3:] * cfg.rotation_scale)
+    final_pos = seed_pos + quat_apply(seed_quat, delta[:, :3])
+    local_rotation = quat_box_plus(identity, delta[:, 3:])
     final_quat = quat_mul(seed_quat, local_rotation)
     return final_pos, final_quat, pregrasp_position(final_pos, final_quat)
+
+
+def refine_pose(seed_pos, seed_quat, actions, cfg):
+    """训练动作项和候选推理共用的局部残差合成。"""
+    return apply_local_residual(seed_pos, seed_quat, local_residual(actions, cfg))
 
 
 class GraspResidualAction(ActionTerm):
@@ -212,6 +222,7 @@ class GraspResidualAction(ActionTerm):
         self._raw_action[env_ids] = 0
         for value in self.values.values():
             value[env_ids] = 0
+        self.values["mean_force"][env_ids] = torch.nan
         for value in (self.grasp_valid, self.swing_observed, self.dropped, self.lost_contact_steps, self.hold_steps,
                       self.strike_hits, self.strike_first_hit_step, self.strike_impulse, self.recovery_ok,
                       self.impact_started, self.finished, self.returning,
@@ -569,7 +580,7 @@ class GraspResidualAction(ActionTerm):
         actual_window_s = window_steps * self._env.physics_dt
         per_strike_mean_force = self.strike_impulse / actual_window_s
         self._store(values["impact_impulse"], self.strike_impulse.sum(dim=-1))
-        self._store(values["mean_force"], per_strike_mean_force.mean(dim=-1))
+        self._store(values["mean_force"], per_strike_mean_force.sum(dim=-1) / values["hit_count"])
         self._store(values["strike_force_1"], per_strike_mean_force[:, 0])
         self._store(values["strike_force_2"], per_strike_mean_force[:, 1])
         self._store(values["strike_force_3"], per_strike_mean_force[:, 2])
@@ -591,6 +602,10 @@ class GraspResidualAction(ActionTerm):
         self._store(values["task_success"], torch.where(
             ~self.returning, (all_hits & holding).float(), values["task_success"]))
 
+    def _collect_force(self):
+        # collect 保留三次机会的时间诊断口径，不读取尚无成功敲击时为 NaN 的 mean_force。
+        return sum(self.values[f"strike_force_{i}"] for i in (1, 2, 3)) / NUM_STRIKES
+
     def observe_substep(self):
         for active, sample in self.samples:
             if active[self._substep]:
@@ -600,7 +615,7 @@ class GraspResidualAction(ActionTerm):
             self.on_physics_step(self)
         # 返回值供 collect metric 记录；框架会对子步返回值求平均，该日志不等于最终窗口平均力。
         # 奖励实际由 rewards.score() 读取 values 中各自的缓存，与这里的返回值分开。
-        return self.values["mean_force"]
+        return self._collect_force()
 
 
 def collect_attempt(env):

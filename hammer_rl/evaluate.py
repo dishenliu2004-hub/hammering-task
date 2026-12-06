@@ -1,4 +1,4 @@
-"""逐候选或每场景选择一次，使用相同固定执行器评估与 native 回放。"""
+"""从每个场景的 AnyGrasp 或知识库引导抓姿评估并回放锤击。"""
 
 import argparse
 from contextlib import nullcontext
@@ -17,8 +17,10 @@ from mjlab.utils.lab_api.math import quat_apply
 
 from .collection import HammerCollectionEnv, candidate_batches
 from .env_cfg import make_env_cfg
+from generation.actions import local_residual
+from generation.rewards import mean_strike_force
 from generation.observations import sync_data
-from .inference import load_models, select_candidates
+from .inference import load_models
 
 
 class _TerminalMetrics(RecorderTerm):
@@ -78,19 +80,22 @@ def main():
     parser.add_argument("--data-file", default="weight/hammer_rl/reset_bank_ab_256.npz")
     parser.add_argument("--split", choices=("train", "eval"), default="eval")
     parser.add_argument("--policy", choices=("zero", "trained"), default="zero")
-    parser.add_argument("--selection", choices=("all", "sdk", "learned"), default="all")
+    parser.add_argument("--selection", choices=("sdk", "vlm_prior"), default="sdk")
+    parser.add_argument("--knowledge", type=Path, default=Path("weight/prior_dataset/test_002/prior_knowledge.jsonl"))
+    parser.add_argument("--vlm-config", type=Path, default=Path("vlm_reward/configs/vlm.yaml"))
+    parser.add_argument("--vlm-concurrency", type=int, default=4)
+    parser.add_argument("--vlm-output-dir", type=Path, help="保存 VLM 场景输入和抓姿决策")
     parser.add_argument("--checkpoint", type=Path)
-    parser.add_argument("--episodes", type=int, default=32, help="0 为全部；all 按候选，sdk/learned 按场景")
+    parser.add_argument("--episodes", type=int, default=32, help="最多评估的场景数，0 为全部")
     parser.add_argument("--num-envs", type=int, default=16)
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--viewer", choices=("native",))
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--noise", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--hammer-head-extra-mass", type=float, default=0.0)
     parser.add_argument("--grasp-depth-offset", type=float, default=0.0,
                         help="相对缓存抓姿沿接近方向的深度偏移（米）")
-    parser.add_argument("--output", type=Path, help="逐样本原始指标 npz，建议放在 weight/ 下")
+    parser.add_argument("--output", type=Path, help="保存逐场景指标及局部 6 维残差的 NPZ")
     parser.add_argument("--feedback-dir", type=Path, help="输出代表性尝试的阶段关键帧和索引")
     args = parser.parse_args()
     if args.episodes < 0 or args.num_envs < 1:
@@ -98,32 +103,19 @@ def main():
     if args.policy == "trained" and args.checkpoint is None:
         parser.error("trained 策略需要 --checkpoint")
     with np.load(args.data_file) as source:
-        mask = source["split"] == (args.split == "eval")
-        pairs = [(int(s), c) for s in np.flatnonzero(mask)
-                 for c in range(int(source["offsets"][s]), int(source["offsets"][s + 1]))]
-        candidate_count = len(pairs)
-        if args.selection != "all":
-            pairs = [(int(s), int(source["offsets"][s]) + int(source["scores"][
-                source["offsets"][s]:source["offsets"][s + 1]].argmax()))
-                for s in np.flatnonzero(mask)]
-    if not pairs:
+        scenes = np.flatnonzero(source["split"] == (args.split == "eval"))[:args.episodes or None]
+    if scenes.size == 0:
         parser.error("指定划分下没有抓取候选")
-    if args.episodes == 0:
-        args.episodes = len(pairs)
-    stage = "teacher"
     reward_recipe = None
     if args.policy == "trained":
         saved = json.loads((args.checkpoint.parent / "run_config.json").read_text())
-        stage = saved["stage"]
         args.hammer_head_extra_mass = saved["hammer_head_extra_mass"]
         reward_recipe = saved.get("reward_recipe")
-    count = 1 if args.viewer else min(args.num_envs, args.episodes)
-    cfg = make_env_cfg(args.hammer_head_extra_mass, data_file=args.data_file, stage=stage,
+    count = 1 if args.viewer else min(args.num_envs, len(scenes))
+    cfg = make_env_cfg(args.hammer_head_extra_mass, data_file=args.data_file,
         num_envs=count, split=args.split, seed=args.seed, training=False, reward_recipe=reward_recipe)
-    # 对照默认使用相同名义物理参数；--noise 同时用于 zero/teacher/student。
     cfg.randomize_physics = False
     cfg.events.pop("physics", None)
-    cfg.visual_noise = args.noise
     cfg.recorders["terminal"] = RecorderTermCfg(func=_TerminalMetrics)
     env_type = ManagerBasedRlEnv if args.viewer else HammerCollectionEnv
     env = env_type(cfg, device=args.device)
@@ -131,18 +123,29 @@ def main():
     policy = None
     try:
         bank = env.hammer.bank
+        pairs = list(zip(scenes.tolist(), env.hammer.best_candidate.cpu().numpy()[scenes].tolist()))
         depth_offset = torch.zeros_like(bank["local_pos"])
         depth_offset[:, 2] = args.grasp_depth_offset
         bank["local_pos"] += quat_apply(bank["local_quat"], depth_offset)
+        decisions = None
+        if args.selection == "vlm_prior":
+            from .vlm_grasp_selection import generate_grasps, update_candidates
+
+            decision_directory = args.vlm_output_dir or (
+                args.output.parent if args.output else Path("weight/hammer_rl")) / "vlm_prior"
+            decisions = generate_grasps(
+                args.data_file, scenes.tolist(), env.sim.mj_model, args.knowledge, args.vlm_config,
+                decision_directory, concurrency=args.vlm_concurrency,
+                extra_depth=0.03 + args.grasp_depth_offset)
+            pairs = update_candidates(bank, decisions)
         if args.policy == "trained":
-            policy, critic = load_models(args.checkpoint, args.device,
-                                         with_critic=args.selection == "learned")
+            policy, _ = load_models(args.checkpoint, args.device)
         env.seed(args.seed)
         print(f"Evaluation: policy={args.policy}, selection={args.selection}, "
-              f"scenes={len(set(s for s, _ in pairs))}, candidates={candidate_count}, "
-              f"episodes={args.episodes}", flush=True)
+              f"scenes={len(scenes)}", flush=True)
         rows = []
         actions = []
+        residuals = []
         model, data = env.sim.mj_model, mujoco.MjData(env.sim.mj_model)
         if args.viewer:
             from mujoco import viewer as mj_viewer
@@ -159,40 +162,48 @@ def main():
                         viewer.sync()
                         time.sleep(max(0.0, 0.02 - (time.monotonic() - start)))
                 env.action_manager.get_term("grasp").on_physics_step = display
-            for first, selected_tensor in candidate_batches(env, pairs, args.episodes):
-                scene, candidate = selected_tensor.unbind(-1)
+            for first, selected_tensor in candidate_batches(env, pairs, len(scenes)):
                 selected = selected_tensor.tolist()
                 # 环境会保留本批生成的状态张量，供下一批在上下文外 reset。
                 with torch.no_grad():
-                    if args.selection == "learned":
-                        result = select_candidates(env, policy, critic, torch.arange(count, device=env.device))
-                        action = result["action"]
-                        selected = list(zip(scene.tolist(), result["candidate_id"].tolist()))
-                    else:
-                        action = (torch.zeros((count, env.action_manager.total_action_dim), device=env.device) if policy is None else
-                                  policy(wrapper.get_observations()))
+                    action = (policy(wrapper.get_observations()) if policy is not None else
+                              torch.zeros((count, env.action_manager.total_action_dim), device=env.device))
+                    if args.output:
+                        residual = local_residual(action, cfg.actions["grasp"])
+                        if args.selection == "sdk":
+                            residual[:, 2] += args.grasp_depth_offset
+                        residuals.append(residual[:len(scenes) - first])
                     if viewer is not None:
                         sync_data(env, data)
                     if args.feedback_dir:
                         actions.append(action.clone())
-                    _, reward, done, _ = wrapper.step(action)
+                    _, reward, _, _ = wrapper.step(action)
                     captured = env.recorder_manager.get_term("terminal").values
-                for i in range(min(count, args.episodes - first)):
+                for i in range(min(count, len(scenes) - first)):
+                    if decisions is not None:
+                        decisions[first + i]["action"] = action[i].cpu().tolist()
                     rows.append(dict(scene_id=selected[i][0], candidate_id=selected[i][1],
                         reward=float(reward[i]), **{key: float(value[i]) for key, value in captured.items()}))
-                    if args.selection == "learned":
-                        rows[-1]["predicted_score"] = float(result["score"][i])
-                print(f"Evaluated {len(rows)}/{args.episodes} episodes", flush=True)
+                print(f"Evaluated {len(rows)}/{len(scenes)} episodes", flush=True)
         if args.feedback_dir:
             save_feedback(env, wrapper, data, rows, torch.cat(actions), args.feedback_dir)
+        metrics = {name: np.array([row[name] for row in rows]) for name in rows[0]}
         for name in rows[0]:
             if name in ("scene_id", "candidate_id"):
                 continue
-            values = np.array([row[name] for row in rows])
-            print(f"{name}: mean={values.mean():.6f}, p50={np.median(values):.6f}, p90={np.quantile(values, .9):.6f}, max={values.max():.6f}")
+            values = metrics[name]
+            if name == "mean_force":
+                mean = mean_strike_force(metrics)
+                p50, p90, maximum = np.nanmedian(values), np.nanquantile(values, .9), np.nanmax(values)
+            else:
+                mean, p50, p90, maximum = values.mean(), np.median(values), np.quantile(values, .9), values.max()
+            print(f"{name}: mean={mean:.6f}, p50={p50:.6f}, p90={p90:.6f}, max={maximum:.6f}")
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            np.savez(args.output, **{name: np.array([row[name] for row in rows]) for name in rows[0]})
+            np.savez(args.output, residual=torch.cat(residuals).cpu().numpy(), **metrics)
+        if decisions is not None:
+            (decision_directory / "decisions.jsonl").write_text(
+                "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in decisions), encoding="utf-8")
     finally:
         env.close()
 

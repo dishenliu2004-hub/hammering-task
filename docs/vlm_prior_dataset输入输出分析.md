@@ -8,8 +8,8 @@
 Episode 经验记录 + 代表性图像 + 采集清单
     ↓ features.py / extract.py：特征计算、分组、统计、VLM 分析
 结构化先验知识 + 知识清单
-    ↓ retrieve.py：根据新工具和场景进行匹配
-Top-K 历史先验 + 相似度 + 迁移状态
+    ↓ retrieve.py：按文件顺序读取全部知识
+全部五字段先验 → 随现有抓姿请求传入 VLM
 ```
 
 **经验来源是训练后策略的仿真重放。当前模块没有接入在线 RL 决策或在线 VLM 奖励流程。** 下面按各阶段列出实际读取、生成和返回的信息。
@@ -21,7 +21,7 @@ Top-K 历史先验 + 相似度 + 迁移状态
 | 输入来源 | 读取内容 | 用途 |
 |---|---|---|
 | 策略 checkpoint，`.pt` | Actor 权重及随权重保存的观测归一化参数 | 为每个抓取候选生成 6 维抓姿修正 |
-| checkpoint 旁的 `run_config.json` | `stage`、`hammer_head_extra_mass`、`reward_recipe`、`rl` 网络与观测配置 | 恢复策略结构和对应的评估环境 |
+| checkpoint 旁的 `run_config.json` | `hammer_head_extra_mass`、`reward_recipe`、`rl` 网络与观测配置 | 恢复策略结构和对应的评估环境 |
 | reset bank，`.npz` | 场景初态、工具和支撑位姿、相机、深度、抓取候选等 | 恢复场景并逐候选回放 |
 | Tool Profile | 默认 `profiles/hammer.json` | 定义工具语义、坐标轴、模型和 bank 字段映射、夹爪参考 |
 | MuJoCo 场景模型 | `assets/scenes/scene.xml` 及其引用资产 | 获得工具物理属性、几何、支撑结构及接触结果 |
@@ -63,15 +63,7 @@ Tool Profile 提供的语义信息包括：
 
 当前具体配置是：`hammer` 工具、`hand_tool` 工具族、`impact` 任务、`elongated_handle` 可抓取区域、`impact_head` 功能端，以及 `omnipicker_underactuated_two_finger` 夹爪。见 [hammer.json](../vlm_prior_dataset/profiles/hammer.json#L1)。
 
-策略回放还会使用原项目的观测接口：
-
-| 观测 | 内容 |
-|---|---|
-| `public_seed`，50 维 | seed 位姿、候选宽度、开爪控制量、预抓位姿、手指关节位置与速度、相机位姿与内参、任务目标位姿 |
-| `privileged`，87 维 | 公开观测，以及工具真实位姿、工具相对 seed 的位姿、功能端位置、支撑位姿和尺寸、质量、惯量、摩擦参数 |
-| `depth` | `1×120×160` 深度图 |
-
-Actor 实际使用哪些观测组，由保存的训练配置决定。采集器只加载 Actor，逐个候选执行，不使用 Critic 对候选进行筛选。
+策略回放使用 Actor，逐个执行候选。Actor 只读取 87 维 `privileged`。前 50 维包含候选位姿与开度、预抓位姿、手指关节状态、相机标定及目标位姿，其余字段包含工具真实位姿、相对候选位姿、功能端位置、支撑几何与物理参数。数据集另外保存场景深度图，供 VLM 读取视觉证据。
 
 **二、采集阶段输出的信息：`episodes.jsonl`**
 
@@ -96,7 +88,7 @@ Actor 实际使用哪些观测组，由保存的训练配置决定。采集器�
 |---|---|
 | `collection_id`、`run_id` | 采集批次与数据集标识 |
 | `checkpoint`、`data_file` | 策略权重和 bank 的绝对路径 |
-| `split`、`stage` | 数据划分、策略训练阶段 |
+| `split` | 数据划分 |
 | `reward_recipe` | 奖励配方路径引用，可为空 |
 | `episode_index` | 本次采集中的序号 |
 | `source_type` | 当前为 `mujoco_sim` |
@@ -301,159 +293,43 @@ Episode 按任务族、夹爪、可抓取区域类型、工具类别、归一化
 
 **五、提取阶段输出的信息：`prior_knowledge.jsonl`**
 
-每行是一条先验。它由“VLM 生成的解释与规则”和“Python 补充的统计与状态”组成。
-
-VLM 输出的字段如下：
+每行是一条先验，模型输出和落盘记录均只包含以下五个字段：
 
 | 字段 | 含义 |
 |---|---|
 | `knowledge_level` | 知识层级：`tool_instance`、`tool_family`、`shared_geometry` |
-| `task_family` | 任务族；落盘时由 Python 按支持案例确定 |
-| `required_tool_features` | 适用工具需要具有的特征 |
-| `scene_conditions` | 适用的场景条件 |
-| `grasp_strategy` | 抓取策略 |
-| `observed_pattern` | 数据支持的观察规律 |
-| `physical_mechanism` | 对规律的物理解释 |
-| `transfer_hypothesis` | 向其他工具迁移的假设 |
-| `applicability` | 适用条件 |
-| `limitations` | 限制和不适用条件 |
-| `supporting_episode_ids` | 支持该规律的案例 ID |
-| `counterexample_episode_ids` | 反例 ID |
+| `observed_pattern` | 一句话概括观察，不超过 80 字 |
+| `grasp_strategy` | 一句话给出抓取原则和改善目标，不超过 120 字 |
+| `applicability` | 适用条件，最多 3 项 |
+| `limitations` | 关键例外、证据限制和迁移边界，最多 2 项 |
 
-其中 `grasp_strategy` 包含五条规则：
+VLM 每批返回 0–3 条知识；没有可提炼规律时返回空的 `priors` 数组。
+Python 直接追加五字段记录，不再补充标识符、统计、证据 ID、检索特征、状态或生成信息。
+批次分析所需的输入特征与统计保持原有计算方式；知识来源和增量进度继续记录在
+`knowledge_manifest.json` 中。输出结构见 [schema.py](../vlm_prior_dataset/schema.py)。
 
-```text
-approach_direction_rule     接近方向规则
-grasp_region_rule          抓取区域规则
-depth_adjustment_rule      深度修正规则
-rotation_adjustment_rule   旋转修正规则
-candidate_selection_rule   候选选择规则
+**六、知识读取阶段读取什么、返回什么**
+
+读取入口是 [retrieve_priors()](../vlm_prior_dataset/retrieve.py)，唯一参数为知识文件路径：
+
+```python
+retrieve_priors(knowledge_file)
+# {"retrieved_priors": [五字段先验, ...]}
 ```
 
-没有可提炼规律时，VLM 可以返回空的 `priors` 数组。输出结构见 [schema.py](../vlm_prior_dataset/schema.py#L68)。
+全部记录按文件顺序返回，每条仅取五字段知识；旧格式记录的额外字段不会进入读取结果。
+不再接收查询或 Top-K 参数，不计算相似度或附加迁移状态。
 
-Python 为每条先验补充：
+CLI 将全部记录以 JSON 打印到标准输出：
 
-| 字段 | 内容 |
-|---|---|
-| `schema_version` | 结构版本 |
-| `prior_id` | 唯一先验 ID |
-| `statistics` | 该条先验的支持案例统计 |
-| `evidence_tool_ids` | 支持案例覆盖的工具 ID |
-| `validation_status` | 证据覆盖范围 |
-| `transfer_status` | 支持／迁移假设状态 |
-| `retrieval_features` | 用于检索的特征摘要 |
-| `generation` | 生成模型与来源追踪信息 |
-
-`statistics` 的全部内容为：
-
-| 类别 | 字段 |
-|---|---|
-| 样本覆盖 | `episode_count`、`unique_scene_count`、`unique_tool_count`、`supporting_count`、`counterexample_count` |
-| 结果统计 | `lift_success_rate`、`stable_grasp_rate`、`drop_rate`、`task_success_rate`、`hit_progress_mean` |
-| 抓取位置 | `grasp_region_s_median`、`grasp_region_s_iqr` |
-| 原单位深度修正 | `depth_adjustment_m_median`、`depth_adjustment_m_iqr` |
-| 归一化深度修正 | `depth_adjustment_normalized_median`、`depth_adjustment_normalized_iqr` |
-| 平移修正 | `translation_delta_median`、`translation_delta_iqr` |
-| 旋转修正 | `rotation_delta_median`、`rotation_delta_iqr` |
-| 接近方向分布 | `approach_axis_distribution`，每项含 `axis_bin_center`、`count` |
-| 汇总对象 | `depth_adjustment_statistics`、`grasp_region_statistics`，分别重复组织上述对应统计 |
-
-其中：
-
-- `stable_grasp_rate` 直接取 `grasp_before_swing` 的均值。
-- 每条先验的统计按其**支持案例**计算；反例另记数量。
-- `iqr` 表示第 75 百分位减第 25 百分位。
-- 这些数值由 Python 计算，VLM 不生成统计数值。
-
-`retrieval_features` 保存：
-
-```text
-task_family
-gripper_profile
-tool_family
-graspable_part_type
-
-geometry_features:
-  graspable_aspect_ratio
-  width_to_gripper_aperture
-  functional_end_offset_normalized
-
-scene_geometry_features:
-  support_normal_tool
-  approach_axis_support
-  graspable_axis_support
-  task_load_axis_support
-  tool_position_support_normalized
+```bash
+python -m vlm_prior_dataset.retrieve \
+  --knowledge data/prior_dataset/test_002/prior_knowledge.jsonl
 ```
 
-几何和场景摘要取支持案例的均值。
-
-`generation` 保存：
-
-`model`、`response_id`、`extraction_id`、`analyzed_episode_ids`。
-
-验证与迁移状态的实际规则为：
-
-| 字段 | 值及含义 |
-|---|---|
-| `validation_status=single_tool_only` | 支持案例只覆盖一个工具、一个场景 |
-| `validation_status=within_tool_supported` | 同一工具覆盖多个场景 |
-| `validation_status=cross_tool_candidate` | 支持案例覆盖多个工具 |
-| `transfer_status=hypothesis` | family/shared_geometry 知识只有一种工具提供证据 |
-| `transfer_status=supported` | 实例知识，或已有多工具支持案例 |
-
-当前代码不会生成 `cross_tool_validated` 或 `transfer_status=validated`。组装逻辑见 [extract.py](../vlm_prior_dataset/extract.py#L46)。
-
-**六、检索阶段读取什么、返回什么**
-
-检索入口是 [retrieve_priors()](../vlm_prior_dataset/retrieve.py#L31)。
-
-| 输入 | 内容 |
-|---|---|
-| `knowledge_file` | 已生成的 `prior_knowledge.jsonl` |
-| `top_k` | 返回数量，默认 3 |
-| `query.task_family` | 查询任务族 |
-| `query.gripper_profile` | 查询夹爪类型 |
-| `query.tool.tool_id` | 查询工具实例 ID |
-| `query.tool.tool_family` | 工具类别 |
-| `query.tool.graspable_part_type` | 可抓取区域类型 |
-| `query.tool.geometry_features` | 查询工具的几何特征 |
-| `query.scene` | 工具相对支撑姿态、支撑参考法向及可选场景特征 |
-| `query.anygrasp_candidates` | 查询格式允许携带，但当前检索代码未使用 |
-
-参与几何比较的字段只有：
-
-`graspable_aspect_ratio`、`width_to_gripper_aperture`、`functional_end_offset_normalized`。
-
-参与场景比较的字段只有：
-
-`support_normal_tool`、`approach_axis_support`、`graspable_axis_support`、`task_load_axis_support`、`tool_position_support_normalized`。
-
-其中，部分场景特征可由 `tool_pose_in_support_frame`、支撑 `normal_local` 和 `graspable_length_m` 自动计算。查询未提供的比较特征不参与评分。
-
-检索过程会：
-
-- 硬性匹配任务族和夹爪。
-- 限制实例专属知识只能用于证据中出现过的工具实例。
-- 比较可抓取区域类型、工具类别、上述几何与场景特征。
-- 将支持案例数量纳入相似度。
-
-质量、惯量和策略文本目前不直接进入相似度计算。
-
-返回结构为：
-
-| 输出字段 | 内容 |
-|---|---|
-| `query_tool_id` | 查询工具 ID |
-| `retrieved_priors` | 按相似度排序的 Top-K 先验列表 |
-| 每条结果的原始字段 | 保留该条先验的完整内容，包括规则、统计、证据 ID 和验证状态 |
-| `similarity` | 检索相似度 |
-| `query_transfer_status` | 针对本次查询工具的迁移状态 |
-
-查询工具没有出现在该先验的支持工具中时，`query_transfer_status` 被设为 `hypothesis`。
-
-**检索结果提供历史经验与规则；当前代码不会选择最终 AnyGrasp 候选、生成最终抓取位姿或执行控制。** CLI 将结果以 JSON 打印到标准输出，未自动保存结果文件。`prompts/retrieve_priors.md` 是后续 Planner 的阅读说明，当前检索函数没有调用它或调用 VLM。
+知识读取本身不调用 VLM。全部先验随现有抓姿请求传入，由 VLM 结合当前场景、
+`knowledge_level`、`applicability` 和 `limitations` 判断适用性，不新增独立筛选请求。
+`prompts/retrieve_priors.md` 提供相应阅读说明。
 
 **七、最终生成的文件及当前实际数据情况**
 

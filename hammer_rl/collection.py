@@ -127,7 +127,7 @@ class HammerCollectionEnv(_HammerGraphEnv):
                         else:
                             sample(self._tick)
                     # collect 是本任务唯一的逐子步 metric，沿用 mjlab 的累加器。
-                    self.metrics_manager._substep_accum[0].add_(grasp.values["mean_force"])
+                    self.metrics_manager._substep_accum[0].add_(grasp._collect_force())
 
             if repeats == 1:
                 cycle()
@@ -223,7 +223,7 @@ class HammerTrainingEnv(_HammerGraphEnv):
                     run_phase(i, self._refresh_snapshot_worlds)
                 else:
                     run_phase(i, lambda: sample(self.ticks))
-            self.force_sum.add_(torch.where(self.active, grasp.values["mean_force"], 0))
+            self.force_sum.add_(torch.where(self.active, grasp._collect_force(), 0))
             self.finished_ids_mask.copy_(self.active & (
                 grasp.dropped
                 | ((self.ticks == grasp.lift_end) & (grasp.values["lift_success"] == 0))

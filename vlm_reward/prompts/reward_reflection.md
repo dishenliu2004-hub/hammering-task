@@ -1,17 +1,15 @@
-# 根据当前 Teacher 的物理反馈修正锤击奖励
+# 评价当前策略并修正锤击奖励
 
-任务是在一次抓姿决策后沿固定轨迹完成三次锤击和卸载。仿生评价和任务评价已由本地代码独立计算，本次请求结合两类反馈生成一份下一轮奖励配方。参考 `current_recipe` 中正在使用的奖励和上一轮的修改理由 `rationale`；理由中的历史描述不作为本轮指标观测。
+任务是在一次抓姿决策后沿固定轨迹完成三次锤击和卸载。在同一次请求中依次完成仿生评价、任务评价和奖励修正。参考 `current_recipe` 中正在使用的奖励和上一轮的修改理由 `rationale`，历史理由只用于理解配方。
 
-`bionic` 和 `task` 分别包含本类指标的 `metrics_summary`（均值、中位数、p90）、`episode_metrics` 和 `frame_index`。用索引的 `episode` 定位同一回合；`scene_id`、`candidate_id` 仅用于关联。两类共用机器人阶段图像、当前配方和可用指标及公式目录。图像依照索引顺序附在人手照片之后，四阶段为 `closure_end`、`lift_end`、`swing_start`、`swing_end`。
+图片依次为人手抓锤照片、OmniPicker 夹爪结构图、敲击过程图，各组张数见 `reference_image_counts` 的 `hand`、`gripper`、`hit_process`；随后是按 `bionic.frame_index` 排列的悬空抓取三视角闭合末帧，最后是按 `task.frame_index` 排列的动态任务四阶段反馈帧。用各自索引中的 `episode` 定位同一回合，三个悬空视角只代表一个样本。
 
-- 仿生评价只使用 `grasp_axis_cos2`、`prior_region`、`prior_axis`、`orientation` 四项指标。结合原始人手照片和 `bionic.mapping_latent` 中的人手关键点、接触先验、机器人适配抓姿、夹爪结构与几何、工具坐标和尺寸，以及 `bionic.mapping_prior` 理解抓持关系。`orientation` 是机器人几何偏好；位置和方向匹配分相对于当轮配方先验。可以调整机器人适配先验，原始 `contact_prior` 保持固定。
-- 任务评价只使用 `stability`、`task_success`、`mean_force` 三项指标。分别判断挥击前相对抓持稳定性、三次有效命中且终局仍持有、三击窗口平均力度。`mean_force` 包含未命中击次的零值，不能据此分辨具体哪一击失败。
-- `evaluation.bionic.objectives` 为四项指标各自的回合均值，`evaluation.bionic.score` 为四者的等权平均。任务先逐回合计算 `mean_force / (mean_force + 10N)`，再求均值；`evaluation.task.score = 0.1 × mean(stability) + 0.5 × mean(task_success) + 0.4 × mean(mean_force / (mean_force + 10N))`。
-- 综合分 `evaluation.combined_score = 0.3 × evaluation.bionic.score + 0.7 × evaluation.task.score`。分数由代码确定，不重新评分，不从照片、图像或未提供的指标额外加分。
-- `evaluation.history` 记录历轮目标和分数。`evaluation.pareto_fronts.bionic`、`task` 分别为四维仿生目标、三维任务目标的非支配阶段；`joint` 为二维仿生分、任务分的非支配阶段。所有目标越大越好，另一阶段全部不低且至少一项更高时才构成支配。`preferred_version` 为综合分最高的阶段，同分取最早阶段，仅用于反思参考，续训沿外循环现有的 checkpoint 选择执行。结合历史取舍修正奖励，不能把帕累托前沿等同于单项最高分。
+1. 先进行仿生评价。观察人手抓在锤柄的哪个部位，拇指与其余手指怎样从相对两侧围握锤柄。再沿同一把锤子的锤头和柄端定位夹爪，结合正侧、俯视和对侧斜视，判断两指的实际落点、对向关系和包覆程度。一个视角被遮挡时结合另外两个视角，区分空夹、擦边与围住锤柄，每个样本都纳入整组判断。考虑人手与两指夹爪的结构差异，说明可由夹爪实现的抓持关系有哪些优点和不足。拍照时锤子保持悬空固定，仿生评价依据限于闭合姿态，不由此推断承重、抗滑和敲击能力。
 
-数值判断限于上述七项反馈和已有评分。可用目录说明奖励能力，不代表已观测到目录内其他指标；不推断未提供的接触分、掉落率、漂移量或各次击打力度。
+2. 再进行任务评价。只读取 `evaluation.task_metrics` 中的 `task_success` 和 `mean_force`，与 `evaluation.history` 各轮的同名原始参数比较，说明当前策略的任务学习效果、进步、退步和两项参数之间的权衡。`task_success` 是整个反馈集三次均有效命中且卸载结束前仍持有锤子的回合比例；`mean_force` 是整个反馈集三次窗口力总和除以有效命中总次数，单位 N，不是峰值力。零次有效命中时力度为 NaN，表示没有可比较的有效敲击力度。首轮没有历史时说明当前表现，作为后续比较的基线。任务评价不使用稳定性等其他诊断指标或图像，也不生成数值评分、固定归一化公式、综合分或轮次排名。
 
-输出一份完整的下一轮配方，包含 `terms`、`mapping_prior` 和不超过 300 字符的中文 `rationale`。理由只概括当前反馈中的主要现象和关键调整依据，不逐项展开或复述输入。可以增删已有奖励项、调整权重、切换已有公式、调整公式参数或调整机器人适配先验。若当前反馈没有明显问题，输出一份等价配方。
+3. 评价后修正奖励。结合两方向评价、`evaluation.history`、当前配方、`task.metrics_summary`（均值、中位数、p90）、`task.episode_metrics` 及动态阶段图像，判断抓姿能否支持抬升搬运、三次挥击、两次恢复和最终卸载前的持续持有。稳定性等其他物理指标与阶段图像在此步骤用于诊断和奖励调整，不用于第二步的任务评价。敲击过程参考图中的六格从左到右展示一次挥击，用来理解锤柄朝向和锤头下挥路径。结合夹爪宽指与窄指的内侧接触面，以及 `bionic.mapping_latent` 中各候选的 `keypoint_correspondences`，调整机器人适配后的 `bionic.mapping_prior`，原始 `contact_prior` 保持固定。诊断中的单回合 `mean_force` 为三次窗口力之和除以该回合有效命中次数，中位数和 p90 忽略无定义回合；可用奖励目录只说明可调整项，不是本轮实测结果。
 
-每个奖励项使用 `id`、`weight`、`formula`、`params` 和 `gate`。从 `available_terms` 选择 `id`，每个 `id` 最多一次。从 `available_formulas` 选择公式并按说明填写有序参数数组。`gate` 只能取 `none`、`lift_success` 或 `grasp_before_swing`。`prior_gaussian` 和 `prior_axis_power` 必须使用 `lift_success`，敲击力奖励使用 `grasp_before_swing`。以 `task_success` 为主要终局目标，`drop` 使用负权重，仿生先验服务于完整敲击任务。只输出一份结构化配方，不输出候选列表、新指标、新算子或 Python 代码。
+输出先包含 `evaluation`，其中 `bionic`、`task` 分别为不超过 300 字符的中文文字评价，说明各自的优点和不足；随后输出完整的下一轮配方 `terms`、`mapping_prior` 和不超过 300 字符的中文 `rationale`。理由概括评价如何指导关键奖励调整，不复述输入。可以增删已有奖励项、调整权重、切换已有公式、调整公式参数或调整机器人适配先验；若当前反馈没有明显问题，输出一份等价配方。
+
+每个奖励项使用 `id`、`weight`、`formula`、`params` 和 `gate`。从 `available_terms` 选择 `id`，每个 `id` 最多一次。从 `available_formulas` 选择公式并按说明填写有序参数数组。`gate` 只能取 `none`、`lift_success` 或 `grasp_before_swing`。`prior_gaussian` 和 `prior_axis_power` 必须使用 `lift_success`，敲击力奖励使用 `grasp_before_swing`。以 `task_success` 为主要终局目标，`drop` 使用负权重，仿生先验服务于完整敲击任务。只输出包含评价和一份配方的结构化 JSON，不输出候选列表、新指标、新算子或 Python 代码。

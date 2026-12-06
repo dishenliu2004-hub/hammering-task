@@ -1,6 +1,6 @@
 # 离线工具抓取先验知识库
 
-本模块只构建、提取和检索离线知识。采集是训练完成后的策略重放，不恢复 PPO 历史轨迹。
+本模块只构建、提取和读取离线知识。采集是训练完成后的策略重放，不恢复 PPO 历史轨迹。
 不接入在线 RL 推理或 VLM 奖励流程，不增加依赖、数据库或新的 API 客户端。
 
 ## 模块与数据流
@@ -10,7 +10,7 @@ checkpoint + run_config.json + reset bank + Tool Profile
     → collect.py → adapters/hammer.py → episodes.jsonl + 代表性图像
     → features.py → 分组、归一化与 Python 统计
     → extract.py → 现有 vlm_reward.api_client.design
-    → prior_knowledge.jsonl → retrieve.py → 历史先验 Top-K
+    → prior_knowledge.jsonl → retrieve.py → 全部五字段先验 → 现有抓姿 VLM 请求
 ```
 
 | 文件 | 用途 |
@@ -20,7 +20,7 @@ checkpoint + run_config.json + reset bank + Tool Profile
 | `features.py` | 工具无关的特征、分组、样本统计和检索摘要 |
 | `extract.py` | 有限批次和图片的 VLM 请求，追加知识与更新索引摘要 |
 | `schema.py` | Episode、Prior 数据契约及 Structured Outputs Schema |
-| `retrieve.py` | 无向量数据库的特征相似度检索接口与 CLI |
+| `retrieve.py` | 按文件顺序读取全部五字段先验的接口与 CLI |
 | `profiles/` | 当前工具映射和新工具模板 |
 | `configs/prior.yaml` | 模型、Prompt、批次及图像数量配置 |
 | `prompts/` | 提取约束和后续 Planner 阅读检索结果的说明 |
@@ -50,7 +50,7 @@ Profile 必须定义工具实例与类别、任务族、可抓取区域和功能
 
 `episodes.jsonl` 每行一个完整 Episode：
 
-- `source`：checkpoint、bank 路径、划分、训练阶段、奖励配方引用及采集批次。
+- `source`：checkpoint、bank 路径、划分、奖励配方引用及采集批次。
 - `scene`：场景 ID、工具与支撑世界位姿、工具相对支撑的位姿、支撑几何、相机参数。
 - `tool`：通用工具属性、模型几何、惯量、可抓取段和 Profile 快照。
 - `grasp`：全局 `candidate_id`、场景内 `candidate_index`、原始 AnyGrasp 数据、seed、
@@ -68,7 +68,7 @@ Profile 必须定义工具实例与类别、任务族、可抓取区域和功能
 `features.grasp_region_s_unclipped` 保留区间外投影。规划位置和闭合轴均不冒充实际接触位置或接触轴。
 
 `prior_knowledge.jsonl` 每行一条先验。VLM 每批只输出 0–3 条最有价值、彼此不同的知识，
-合并同批次内的重复规律；没有可提炼规律时输出空数组。精简后的 VLM 字段为：
+合并同批次内的重复规律；没有可提炼规律时输出空数组。模型响应与落盘记录仅包含以下五个字段：
 
 | 字段 | 内容 |
 |---|---|
@@ -77,20 +77,14 @@ Profile 必须定义工具实例与类别、任务族、可抓取区域和功能
 | `grasp_strategy` | 一句话操作原则及改善目标，不超过 120 字，类型为字符串 |
 | `applicability` | 工具特征、场景及适用条件，最多 3 项 |
 | `limitations` | 关键例外、证据限制及迁移边界，最多 2 项 |
-| `supporting_episode_ids` | 该规律的支持案例 ID |
-| `counterexample_episode_ids` | 该规律的反例 ID |
 
-正文默认使用中文，不展开物理机制、迁移论述和固定五项策略，不复述案例编号或统计清单；
-证据 ID 保留完整。Python 从支持案例写入 `task_family`，计算逐条统计、证据工具和检索特征，
-并写入验证与迁移状态及生成信息。
-新先验及知识清单使用版本 `2.0`，Episode 和采集清单仍为 `1.0`；历史先验保持原样，
-检索器可以读取新旧格式及混合记录。当前仅合并批内重复，不做跨批次去重。
-`stable_grasp_rate` 直接采用现有 `grasp_before_swing`，不定义新的稳定阈值。
+正文默认使用中文，不展开物理机制、迁移论述和固定五项策略，不复述案例编号或统计清单。
+Python 直接写入五字段记录，不补充逐条统计、证据 ID、检索特征、验证与迁移状态或生成信息。
+知识清单继续使用版本 `2.0`，Episode 和采集清单仍为 `1.0`；知识条目不包含版本字段。
+当前仅合并批内重复，不做跨批次去重。
 
 层级为 `tool_instance`、`tool_family`、`shared_geometry`。
-验证状态按支持案例覆盖范围取 `single_tool_only`、`within_tool_supported` 或 `cross_tool_candidate`。
-单工具数据的 family/shared_geometry 知识一律 `transfer_status=hypothesis`。
-本模块不执行独立的跨工具验证，因此不会产生 `cross_tool_validated` 或 `transfer_status=validated`。
+单工具证据及未验证的跨工具迁移边界由 `limitations` 说明。
 
 同一输出目录再次采集时，用新的采集批次 ID 追加 Episode 和图像，不覆盖历史经验。
 再次提取时，在所选场景内，以 `knowledge_manifest.json` 中尚未分析的 Episode 为新数据，
@@ -109,7 +103,7 @@ export MPLBACKEND=Agg
 
 python -m vlm_prior_dataset.collect \
   --data-file weight/hammer_rl/reset_bank_v1_256.npz \
-  --checkpoint weight/hammer_rl/runs/teacher/teacher_01_human/model_best.pt \
+  --checkpoint weight/hammer_rl/runs/ppo_01_human/model_best.pt \
   --split train --selection all --episodes 0 --num-envs 256 --device cuda:0 \
   --output-dir data/prior_dataset/test_001
 ```
@@ -154,7 +148,7 @@ python -m vlm_prior_dataset.extract \
 JSONL 沿用完整读取与分组方式；发送给 VLM 的记录、统计及知识清单覆盖信息使用抽样结果。
 深度伪彩图复用现有 RGBD 工具，并随图片传入真实色标范围。VLM 请求使用严格 JSON Schema。
 
-发送前仅精简请求副本，本地 Episode 和知识输出格式保持不变：
+发送前精简分析请求副本，本地 Episode 保持完整：
 
 - `profiles` 按 Profile ID 共享工具身份、部位类型、夹爪、工具轴、抓取段端点语义和候选额外深度，
   不发送模型名称、文件路径和 bank 映射。
@@ -165,52 +159,21 @@ JSONL 沿用完整读取与分组方式；发送给 VLM 的记录、统计及知
   不发送候选矩阵、seed／最终／预抓完整位姿、Actor 原始动作和规划 TCP 坐标。
 - `outcome` 完整保留一次；请求统计删除与平铺字段重复的深度和区域汇总对象；图像证据省略文件路径，
   保留案例、序号、类型、阶段和深度色标。
-- 请求中的浮点数统一为 6 位有效数字，保留小量级惯量的数量级；本地统计、检索和落盘仍使用原始精度。
+- 请求中的浮点数统一为 6 位有效数字，保留小量级惯量的数量级；本地 Episode 仍使用原始精度。
 
-检索查询示例，保存为 `weight/hammer_rl/vlm_prior_dataset/wrench_query.json`：
-
-```json
-{
-  "task_family": "impact",
-  "tool": {
-    "tool_id": "wrench",
-    "tool_family": "hand_tool",
-    "graspable_part_type": "elongated_handle",
-    "geometry_features": {
-      "graspable_length_m": 0.15,
-      "graspable_aspect_ratio": 3.0,
-      "width_to_gripper_aperture": 0.4,
-      "functional_end_offset_normalized": 1.1
-    }
-  },
-  "scene": {
-    "tool_pose_in_support_frame": {
-      "position_m": [0.2, 0.0, 0.15],
-      "quaternion_xyzw": [0.0, 0.0, 0.0, 1.0]
-    },
-    "support_geometry": {"normal_local": [0, 0, 1]}
-  },
-  "gripper_profile": "omnipicker_underactuated_two_finger",
-  "anygrasp_candidates": []
-}
-```
-
-示例中的尺寸和姿态仅展示格式，实际查询使用待抓取工具的真实场景数据。
-也可在 `scene` 提供 `approach_axis_support` 等标准特征；未提供的特征不参与比较。
+读取知识库中的全部先验：
 
 ```bash
 python -m vlm_prior_dataset.retrieve \
-  --knowledge weight/hammer_rl/vlm_prior_dataset/hammer_run_001/prior_knowledge.jsonl \
-  --query-json weight/hammer_rl/vlm_prior_dataset/wrench_query.json --top-k 3
+  --knowledge data/prior_dataset/test_002/prior_knowledge.jsonl
 ```
 
 Python 接口为 `from vlm_prior_dataset.retrieve import retrieve_priors`，
-调用 `retrieve_priors(query, knowledge_file, top_k=3)`。
-返回查询工具 ID、Top-K 先验及相似度、证据索引和验证状态。
-检索先匹配任务与夹爪，比较区域类型、工具类别、归一化尺寸、功能端偏置、场景姿态和证据数量。
-实例专属知识只用于该实例；family/shared_geometry 可以跨工具检索。
-对证据中未出现的工具，另标 `query_transfer_status=hypothesis`，保留历史知识本身的验证状态。
-检索不调用 VLM，查询中的 AnyGrasp 候选留给未来 Planner；本次不选择最终抓姿或执行控制。
+调用 `retrieve_priors(knowledge_file)`，返回 `{"retrieved_priors": [...]}`。
+全部记录按文件顺序返回，每条仅取上述五个字段；读取旧格式记录时也只取这五项。
+不接收查询或 Top-K 参数，不计算相似度、不筛选或截断知识。
+全部先验随现有抓姿请求传入 VLM，由模型结合 `knowledge_level`、`applicability`、`limitations`
+及当前场景判断适用性；不增加独立筛选请求。
 
 ## 接入新工具
 

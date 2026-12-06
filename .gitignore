@@ -32,3 +32,5 @@ MUJOCO_LOG.TXT
 
 /docs/hammering-task_password.txt
 /docs/qwen-api-key.txt
+
+/data/prior_dataset/test_002/episodes.jsonl

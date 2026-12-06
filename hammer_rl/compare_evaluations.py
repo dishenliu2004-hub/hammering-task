@@ -1,4 +1,4 @@
-"""总体对比 AnyGrasp 与训练权重的敲击成功率和最大敲击力。"""
+"""对比原抓姿与知识库引导新抓姿在指定训练权重下的锤击表现。"""
 
 import argparse
 import csv
@@ -9,8 +9,9 @@ import sys
 
 import numpy as np
 
-METRICS = (("valid_strike", 100.0, np.mean),
-           ("mean_force", 1.0, np.mean))
+from generation.rewards import mean_strike_force
+
+METRICS = ("lift_success", "grasp_before_swing", "valid_strike", "task_success")
 
 
 def main():
@@ -24,6 +25,9 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--anygrasp-extra-depth", type=float, default=0.03,
                         help="AnyGrasp 原始预测深度上的额外深入量（米），替换缓存中的 0.03 m")
+    parser.add_argument("--knowledge", type=Path, default=Path("weight/prior_dataset/test_002/prior_knowledge.jsonl"))
+    parser.add_argument("--vlm-config", type=Path, default=Path("vlm_reward/configs/vlm.yaml"))
+    parser.add_argument("--vlm-concurrency", type=int, default=4)
     args = parser.parse_args()
     checkpoint = args.checkpoint.resolve()
     config = json.loads((checkpoint.parent / "run_config.json").read_text())
@@ -37,36 +41,32 @@ def main():
         "--seed", str(args.seed),
         "--device", args.device, "--headless",
     ]
-    for name, policy, selection in (("zero", "zero", "sdk"),
-                                    ("trained", "trained", "learned")):
+    rows = []
+    for mode, selection in (("trained", "sdk"), ("trained_vlm_prior", "vlm_prior")):
+        result_path = output_dir / f"{mode}.npz"
         command = [*evaluation, "--data-file", str(data_file),
-            "--policy", policy, "--selection", selection,
-            "--output", str(output_dir / f"{name}.npz")]
-        if policy == "zero":
-            command.extend(("--hammer-head-extra-mass", str(config["hammer_head_extra_mass"])))
-            command.extend(("--grasp-depth-offset", str(args.anygrasp_extra_depth - 0.03)))
-        else:
-            command.extend(("--checkpoint", str(checkpoint)))
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
-    results = {}
-    for name in ("zero", "trained"):
-        with np.load(output_dir / f"{name}.npz") as source:
-            results[name] = dict(source)
-        (output_dir / f"{name}.npz").unlink()
+            "--policy", "trained", "--selection", selection,
+            "--checkpoint", str(checkpoint),
+            "--grasp-depth-offset", str(args.anygrasp_extra_depth - 0.03),
+            "--output", str(result_path)]
+        if selection == "vlm_prior":
+            command += ["--knowledge", str(args.knowledge), "--vlm-config", str(args.vlm_config),
+                        "--vlm-concurrency", str(args.vlm_concurrency),
+                        "--vlm-output-dir", str(output_dir / "vlm_prior")]
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL if selection == "sdk" else None)
+        with np.load(result_path) as source:
+            results = dict(source)
+        result_path.unlink()
+        rows.append((mode, len(results["scene_id"]),
+                     *(results[name].mean() * 100.0 for name in METRICS), mean_strike_force(results)))
     comparison_path = output_dir / "metrics_comparison.csv"
     with comparison_path.open("w", newline="", encoding="utf-8") as comparison_output:
         comparison_writer = csv.writer(comparison_output)
         comparison_writer.writerow((
-            "scenes",
-            "anygrasp_valid_strike_percent", "trained_valid_strike_percent", "delta_valid_strike_pp",
-            "anygrasp_mean_force_N", "trained_mean_force_N", "delta_mean_force_N",
+            "mode", "scenes", "lift_success_percent", "grasp_before_swing_percent",
+            "valid_strike_percent", "task_success_percent", "mean_force_N",
         ))
-        comparison_row = ["all"]
-        for name, scale, aggregate in METRICS:
-            a, b = (aggregate(results[method][name]) * scale
-                    for method in ("zero", "trained"))
-            comparison_row.extend((a, b, b - a))
-        comparison_writer.writerow(comparison_row)
+        comparison_writer.writerows(rows)
     print(comparison_path)
 
 

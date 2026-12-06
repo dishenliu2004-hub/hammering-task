@@ -8,7 +8,6 @@ from tensordict import TensorDict
 from mjlab.managers.event_manager import RecomputeLevel, requires_model_fields
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_conjugate, quat_mul
 
-from visualization.noise.depth_noise import DepthNoise
 from generation.hammer_geometry import HEAD_CENTER_LOCAL
 
 STATE_FIELDS = ("qpos", "qvel", "act", "ctrl", "mocap_pos", "mocap_quat", "eq_active",
@@ -20,17 +19,19 @@ FINGER_GEOMS = tuple(f"gripper_hand_{side}_fingertip_{part}"
 def initialize_task(env):
     """仅在环境构造时加载一次；reset 事件与动作项共享持久 seed buffer。"""
     with np.load(env.cfg.data_file) as source:
-        bank = {key: torch.as_tensor(source[key], device=env.device,
-                  dtype=torch.float32 if source[key].dtype.kind == "f" else None)
-                for key in source.files}
+        offsets, scores = source["offsets"], source["scores"]
+        best_candidate = torch.tensor([start + scores[start:end].argmax()
+            for start, end in zip(offsets[:-1], offsets[1:])], device=env.device)
+        bank = {key: torch.as_tensor(value, device=env.device,
+                  dtype=torch.float32 if value.dtype.kind == "f" else None)
+                for key, value in source.items()}
     model = env.sim.mj_model
     ids = torch.arange(env.num_envs, device=env.device)
     scene_mask = (bank["split"] == (env.cfg.split == "eval")) | (env.cfg.split == "all")
-    task = SimpleNamespace(bank=bank, scene_id=ids * 0, candidate_id=ids * 0,
+    task = SimpleNamespace(bank=bank, best_candidate=best_candidate, scene_id=ids * 0, candidate_id=ids * 0,
         seed_pos=torch.zeros((env.num_envs, 3), device=env.device),
         seed_quat=torch.zeros((env.num_envs, 4), device=env.device),
         open_ctrl=torch.zeros(env.num_envs, device=env.device),
-        depth=torch.zeros((env.num_envs, 1, 120, 160), device=env.device),
         sampling_weights=scene_mask.float(),
         selection=None, hammer_id=model.body("hammer_Object").id,
         handle_geom_id=model.geom("hammer_handle").id,
@@ -48,17 +49,16 @@ def initialize_task(env):
                                    if model.joint(i).name.startswith("gripper_hand_")], device=env.device)
     task.finger_vadr = torch.tensor([int(model.joint(i).dofadr[0]) for i in range(model.njnt)
                                    if model.joint(i).name.startswith("gripper_hand_")], device=env.device)
-    task.noise = DepthNoise(focal_length=float(bank["intrinsics"][0, 0]), baseline=0.05,
-                           min_depth=0.3, max_depth=3.0, filter_size=3).to(env.device)
     env.hammer = task
     # 构造 observation manager 时只需确定维度；第一次 reset 才写真实初始观测。
-    task.public = torch.zeros((env.num_envs, 50), device=env.device)
     task.privileged = torch.zeros((env.num_envs, 87), device=env.device)
 
 
 @requires_model_fields("geom_friction", "body_mass", "body_inertia", "jnt_stiffness", recompute=RecomputeLevel.set_const)
 def randomize_physics(env, env_ids):
     task, model = env.hammer, env.sim.model
+    if env_ids is None:  # startup 事件作用于全部世界。
+        env_ids = torch.arange(env.num_envs, device=env.device)
     count, body = len(env_ids), task.hammer_id
     scale = torch.empty((count, 1), device=env.device).uniform_(*env.cfg.mass_range)
     model.body_mass[env_ids, body] = task.nominal_mass[body] * scale[:, 0]
@@ -78,7 +78,7 @@ def pregrasp_position(position, quaternion):
 
 def public_observation(seed_pos, seed_quat, widths, open_ctrl, *, finger_pos, finger_vel,
                        camera_pos, camera_quat, intrinsics, target_pos, target_quat):
-    """仿真缓存和在线公开输入共用的 50 维字段；仅计算张量。"""
+    """构造特权观测的前 50 维公开字段。"""
     pregrasp = pregrasp_position(seed_pos, seed_quat)
     return torch.cat((seed_pos, seed_quat, widths[:, None], open_ctrl[:, None],
         pregrasp, seed_quat, finger_pos, finger_vel, camera_pos, camera_quat, intrinsics,
@@ -97,11 +97,11 @@ def candidate_observations(env, env_ids, candidate):
     return _initial_observations(env, env_ids, candidate, seed_pos, seed_quat,
         object_pos, object_quat,
         bank["qpos"][scene[:, None], task.finger_qadr],
-        bank["qvel"][scene[:, None], task.finger_vadr], task.depth[env_ids])
+        bank["qvel"][scene[:, None], task.finger_vadr])
 
 
 def _initial_observations(env, env_ids, candidate, seed_pos, seed_quat,
-                          object_pos, object_quat, finger_pos, finger_vel, depth):
+                          object_pos, object_quat, finger_pos, finger_vel):
     task, model = env.hammer, env.sim.model
     bank, count = task.bank, len(env_ids)
     scene = task.scene_id[env_ids]
@@ -125,21 +125,19 @@ def _initial_observations(env, env_ids, candidate, seed_pos, seed_quat,
         object_pos + quat_apply(object_quat, head_offset),
         bank["support_pos"][scene], bank["support_quat"][scene], support_size,
         mass[:, None], inertia, friction), dim=-1)
-    return TensorDict({"public_seed": public,
-                       "privileged": privileged,
-                       "depth": depth}, batch_size=[count])
+    return TensorDict({"privileged": privileged}, batch_size=[count])
 
 
 def bind_candidates(env, env_ids, candidate):
-    """绑定决策前候选及完整夹爪初态；不重置场景、深度或随机化参数。"""
+    """绑定决策前候选及完整夹爪初态，沿用场景和物理随机化参数。"""
     task, data = env.hammer, env.sim.data
     obs = candidate_observations(env, env_ids, candidate)
-    public = obs["public_seed"]
-    seed_pos, seed_quat, pregrasp = public[:, :3], public[:, 3:7], public[:, 9:12]
+    initial = obs["privileged"]
+    seed_pos, seed_quat, pregrasp = initial[:, :3], initial[:, 3:7], initial[:, 9:12]
     task.candidate_id[env_ids] = candidate
     task.seed_pos[env_ids], task.seed_quat[env_ids] = seed_pos, seed_quat
-    task.open_ctrl[env_ids] = public[:, 8]
-    task.public[env_ids], task.privileged[env_ids] = public, obs["privileged"]
+    task.open_ctrl[env_ids] = initial[:, 8]
+    task.privileged[env_ids] = initial
     data.mocap_pos[env_ids, task.mocap_id] = pregrasp
     data.mocap_quat[env_ids, task.mocap_id] = seed_quat
     qadr, vadr = task.base_qadr, task.base_vadr
@@ -181,16 +179,12 @@ def reset_scene(env, env_ids):
     bank, count = task.bank, len(env_ids)
     if task.selection is None:
         scene = torch.multinomial(task.sampling_weights, count, replacement=True)
-        start = bank["offsets"][scene]
-        candidate = start + (torch.rand(count, device=env.device) *
-                            (bank["offsets"][scene + 1] - start)).long()
+        candidate = task.best_candidate[scene]
     else:
         scene, candidate = task.selection
         scene, candidate = scene[env_ids], candidate[env_ids]
     task.scene_id[env_ids] = scene
     restore_scene_model(model, env_ids, bank, scene, task.handle_geom_id, task.hammer_id)
-    depth = bank["depth"][scene]
-    task.depth[env_ids] = task.noise(depth) if env.cfg.visual_noise else depth
     restore_start(env, env_ids, candidate)
 
 

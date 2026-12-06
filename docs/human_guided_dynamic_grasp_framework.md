@@ -14,14 +14,13 @@
 flowchart TD
     A[人手照片与 ContactPose 功能性先验] --> C[VLM 生成初始奖励配方]
     B[OmniPicker 结构与敲击任务描述] --> C
-    C --> D[Teacher 在 train 划分训练]
+    C --> D[策略在 train 划分训练]
     D --> E[评估本阶段最终 checkpoint]
     E --> F[逐回合指标与四阶段图像]
     F -->|还有训练阶段| G[VLM 生成下一阶段配方]
     G --> H[从当前 checkpoint 恢复训练状态]
     H --> D
-    F -->|最终阶段| I[最终 Teacher 权重]
-    I --> J[独立的 Student 蒸馏与 PPO 微调入口]
+    F -->|最终阶段| I[最终策略权重]
 ```
 
 每个训练阶段使用一份固定配方。V1 从头训练，V2 及以后从上一阶段最终 checkpoint 续训，继承 actor、critic、优化器和 SGS 场景采样状态。VLM 每次根据当前阶段反馈生成一份配方，供下一阶段直接使用。最后一阶段训练完成后只执行评估。
@@ -48,19 +47,13 @@ flowchart TD
 
 所有阶段使用 V2.0 JSON 配方。每个奖励项由 `id`、`weight`、`formula`、`params` 和 `gate` 描述。VLM 在已有的物理指标和六种公式内选择奖励项，可调整权重、公式、参数及机器人适配先验。执行器把每项的公式结果乘以权重和门控值，再求和。`task_success` 是主要终局目标，`drop` 用负权重，先验公式以有效抬升门控，敲击力奖励以挥击前有效持有门控。 [配方 Schema](../vlm_reward/reward_schema.py) · [公式与统计口径](TRAINING_METRICS.md)
 
-每次反思同时读取原始人手照片和映射、当前完整配方及理由、评估指标的均值、中位数和 p90，以及带索引的代表性关键帧。接触、包络和承托用于判断抓取是否形成。沿柄位置、对向轴和相对位姿漂移用于判断仿生先验与夹爪实际抓持是否吻合。各次敲击力、有效命中、掉落和恢复用于判断动态任务表现。反思结果写为下一阶段 JSON 配方，生成记录包含模型、响应 ID、父配方 ID、反馈目录和生成理由。 [反思提示词](../vlm_reward/prompts/reward_reflection.md) · [闭环调度器](../vlm_reward/reward_evolution.py)
+每轮由同一次 VLM 请求依次进行仿生评价、任务评价和奖励反思。仿生评价对照原始人手照片与悬空抓取的三视角闭合末帧，说明抓持位置、两指对向及包覆关系的优点和不足；任务评价只比较当前和历史的完整任务完成率、成功敲击平均力度，不计算分数、综合分或轮次排名。奖励修正再结合这些评价、人手照片和映射、当前配方，以及稳定性等现有诊断指标和代表性阶段帧。两方向文字评价、原始任务参数与历史写入当轮 `evaluation.json`，下一阶段配方继续使用 V2.0 JSON，生成记录包含模型、响应 ID、父配方 ID、反馈目录和生成理由。末轮仍评价，但不保存返回的新配方或继续训练。[反思提示词](../vlm_reward/prompts/reward_reflection.md) · [闭环调度器](../vlm_reward/reward_evolution.py)
 
-### 3.3 AnyGrasp 引导的 RL Teacher
+### 3.3 AnyGrasp 引导的 RL 策略
 
-场景准备阶段缓存初始物理状态、深度图和 AnyGrasp 候选。训练时 SGS 根据各场景最近的 `task_success` 历史分配场景采样概率，reset 再从选中场景的缓存候选中均匀抽取一个。Teacher 使用 87 维 `privileged` 观测，actor 针对该候选输出一次 6 维局部残差。平移按 `tanh` 后的分量乘 `0.10 m`，旋转按 `tanh` 后的轴角分量乘 `π/5 rad`，再与候选基座位姿合成。 [重置与观测](../generation/resets.py) · [残差合成与敲击轨迹](../generation/actions.py) · [SGS](../generation/curriculum.py)
+场景准备阶段缓存初始物理状态、深度图和 AnyGrasp 候选。训练时 SGS 根据各场景最近的 `task_success` 历史分配场景采样概率，reset 绑定选中场景的 AnyGrasp 最高分候选。策略使用 87 维 `privileged` 观测，actor 针对该候选输出一次 6 维局部残差。平移按 `tanh` 后的分量乘 `0.10 m`，旋转按 `tanh` 后的轴角分量乘 `π/5 rad`，再与候选基座位姿合成。 [重置与观测](../generation/resets.py) · [残差合成与敲击轨迹](../generation/actions.py) · [SGS](../generation/curriculum.py)
 
-阶段结束后，当前 critic 为 `eval` 划分中每个场景的全部候选评分。Actor 用确定性均值修正最高分候选，仿真执行一次完整尝试，保存指标与回放帧。配方切换发生在两段独立的训练调用之间，续训使用 `--resume`、`--reward-recipe-override` 和本阶段的 `--log-dir`。 [候选推理](../hammer_rl/inference.py) · [训练入口](../hammer_rl/train.py) · [评估入口](../hammer_rl/evaluate.py)
-
-### 3.4 Student 策略蒸馏与推理
-
-Teacher 奖励进化后，可单独执行 `hammer_rl.train --stage distill`，固定教师并用均值动作的 MSE 蒸馏学生。学生接收 `(1, 120, 160)` 深度图和 50 维 `public_seed`，使用 CNN 与 MLP 输出候选局部残差。`--stage student` 可从蒸馏权重初始化学生 actor 并继续 PPO 微调。 [网络与算法配置](../hammer_rl/rl_cfg.py) · [训练入口](../hammer_rl/train.py)
-
-当前在线抓姿入口 `select_grasp()` 接收单视角深度、公开场景字段和世界坐标系中的抓取候选。学生 critic 从候选中打分选择，actor 给出 6D 残差，合成执行位姿并返回预抓位置和开爪控制量。部署前可用 `calibrate.py` 在固定 actor 后校准 critic。 [在线推理](../hammer_rl/inference.py) · [critic 校准](../hammer_rl/calibrate.py)
+Critic 在 PPO 中估计状态价值。阶段结束后，actor 对 `eval` 划分中每个场景的 AnyGrasp 最高分候选输出确定性残差，仿真执行一次完整尝试，保存指标与回放帧。配方切换发生在两段独立的训练调用之间，续训使用 `--resume`、`--reward-recipe-override` 和本阶段的 `--log-dir`。 [候选推理](../hammer_rl/inference.py) · [训练入口](../hammer_rl/train.py) · [评估入口](../hammer_rl/evaluate.py)
 
 ## 四、运行与产物
 
@@ -71,7 +64,7 @@ conda activate hammer
 export MUJOCO_GL=osmesa
 export MPLBACKEND=Agg
 
-output_dir="weight/hammer_rl/runs/teacher/vlm_$(date +%Y%m%d_%H%M%S)"
+output_dir="weight/hammer_rl/runs/vlm_$(date +%Y%m%d_%H%M%S)"
 python -m vlm_reward.reward_designer \
   --hand-image data/grasp_picture \
   --data-file weight/hammer_rl/reset_bank_v1_256.npz \
@@ -81,13 +74,13 @@ python -m vlm_reward.reward_designer \
   --max-iterations 5000
 ```
 
-生成预览后输入 `yes` 开始训练。`--total-iterations` 表示总训练 PPO 更新数，默认 10000；`--max-iterations` 表示每轮内循环的 PPO 更新数，默认 5000。外循环次数为两者相除向上取整，末轮只追加剩余更新。例如总计 12000、每轮 5000 时，依次训练 5000、5000、2000 次。每阶段训练后执行评估，只有后面还有训练阶段时才修正奖励，因此奖励修正次数为外循环次数减一。总数不超过内循环轮次时，仅执行 V1 训练和评估。
+保存预览和初始奖励后自动启动训练。`--total-iterations` 表示总训练 PPO 更新数，默认 10000；`--max-iterations` 表示每轮内循环的 PPO 更新数，默认 5000。外循环次数为两者相除向上取整，末轮只追加剩余更新。例如总计 12000、每轮 5000 时，依次训练 5000、5000、2000 次。每阶段训练后执行评估，只有后面还有训练阶段时才修正奖励，因此奖励修正次数为外循环次数减一。总数不超过内循环轮次时，仅执行 V1 训练和评估。
 
 | 产物 | 用途 |
 | --- | --- |
 | `mapping.json`、`grasp_preview.png` | 保存原始先验、机器人映射和初始关键点对照。 |
 | `reward_vN.json` | 保存第 N 阶段实际使用的配方。 |
-| `teacher_vN/run_config.json`、`teacher_vN/model_<iteration>.pt` | 保存本阶段配置与训练权重。训练入口的 `checkpoint:` 行给出交接用的最终权重。 |
+| `ppo_vN/run_config.json`、`ppo_vN/model_<iteration>.pt` | 保存本阶段配置与训练权重。训练入口的 `checkpoint:` 行给出交接用的最终权重。 |
 | `feedback_vN/metrics.npz`、`feedback_vN/frames/index.json` 与关键帧 | 保存本阶段完整反馈评估及闭合、抬升、挥击前、挥击结束的代表性图像。 |
 
 PPO 使用 reset bank 的 `train` 划分，闭环评估使用同一 bank 的 `eval` 划分。因为 `eval` 参与奖励修正，最终独立测试使用 `hammer_rl.prepare --test-set` 生成的另一份缓存。锤击实验可在不同锤柄尺寸和初态下分析完整成功率与各次敲击力度。清扫和单视角点云直接生成抓姿属于后续研究方向。 [场景准备](../hammer_rl/prepare.py) · [训练和评估指标](TRAINING_METRICS.md)

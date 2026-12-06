@@ -38,7 +38,7 @@ def main():
     window = 20
     for name, scale, label, metric_color in (
         ("task_success", 100.0, "Task success rate (%)", "tab:blue"),
-        ("mean_force", 1.0, "Mean strike force (N)", "tab:orange"),
+        ("mean_force", 1.0, "Mean successful strike force (N)", "tab:orange"),
     ):
         figure, axes = plt.subplots()
         for index, (directory, metrics) in enumerate(runs):

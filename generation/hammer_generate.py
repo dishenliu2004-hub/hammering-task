@@ -104,7 +104,7 @@ def launch_viewer(model, data, simulation):
 
 
 def sample_legacy_placement(rng, scene, *, model=None, expanded=False):
-    """教师 v1 接触公式；可按实际锤柄尺寸和底板可行域扩展采样。"""
+    """v1 接触公式；可按实际锤柄尺寸和底板可行域扩展采样。"""
     while True:
         # position 和 local_quat 均相对于 L 形支架坐标系；四元数采用 wxyz。
         # 支架局部 Z 向上、X 沿底板长边、Y 沿宽度，顶部高度为 0.37 米。

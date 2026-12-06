@@ -1,4 +1,4 @@
-"""每轮三个缓存场景成对展示：学习选择＋残差，与共享候选集的 AnyGrasp 零残差。"""
+"""展示指定训练权重在六个不同场景中的锤击回放。"""
 
 import argparse
 import json
@@ -11,12 +11,12 @@ from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl import RslRlVecEnvWrapper
 
 from hammer_rl.env_cfg import make_env_cfg
-from hammer_rl.inference import load_models, select_candidates
+from hammer_rl.inference import load_models
 from visualization.parallel_hammering import ParallelHammeringViewer
 
 class ComparisonHammeringViewer(ParallelHammeringViewer):
-    def __init__(self, env, actor, critic, spacing, checkpoint):
-        self.actor, self.critic = actor, critic
+    def __init__(self, env, actor, spacing, checkpoint):
+        self.actor = actor
         self.action = torch.zeros((env.num_envs, env.unwrapped.action_manager.total_action_dim), device=env.device)
         super().__init__(env, lambda observations: self.action, spacing)
         self.checkpoint = checkpoint
@@ -28,17 +28,12 @@ class ComparisonHammeringViewer(ParallelHammeringViewer):
         self._show_debug_vis = False
 
     def _prepare_round(self):
-        bank = self.env.unwrapped.hammer.bank
-        scenes = (bank["split"] == (self.env.cfg.split == "eval")).nonzero().flatten()
-        scene = scenes[torch.randint(len(scenes), (3,), device=self.env.device)]
-        sdk = torch.stack([start + bank["scores"][start:end].argmax()
-                           for start, end in zip(bank["offsets"][scene], bank["offsets"][scene + 1])])
-        self.env.unwrapped.hammer.selection = (scene.repeat(2), sdk.repeat(2))
-        self.env.reset()
-        result = select_candidates(self.env.unwrapped, self.actor, self.critic,
-                                   torch.arange(3, device=self.env.device))
-        self.action.zero_()
-        self.action[:3] = result["action"]
+        task = self.env.unwrapped.hammer
+        scenes = (task.bank["split"] == (self.env.cfg.split == "eval")).nonzero().flatten()
+        scene = scenes[torch.randperm(len(scenes), device=self.env.device)[:self.env.num_envs]]
+        task.selection = (scene, task.best_candidate[scene])
+        observations, _ = self.env.reset()
+        self.action[:] = self.actor(observations)
 
     def _execute_step(self):
         self._prepare_round()
@@ -54,8 +49,7 @@ class ComparisonHammeringViewer(ParallelHammeringViewer):
         term = self.env.unwrapped.action_manager.get_term("grasp")
         reward = sum(term.values[name] * cfg.weight for name, cfg in self.env.cfg.rewards.items())
         values = torch.stack((term.values["mean_force"], reward), dim=-1).cpu().tolist()
-        names = [f"{'Trained' if i < 3 else 'AnyGrasp'} {i % 3 + 1}  "
-                 for i in range(self.env.num_envs)]
+        names = [f"Trained {i + 1}  " for i in range(self.env.num_envs)]
         scene = self.env.unwrapped.hammer.scene_id.cpu().tolist()
         candidate = self.env.unwrapped.hammer.candidate_id.cpu().tolist()
         numbers = [f"S{s} C{c} | {force:.3f} N | {total:.4f}"
@@ -64,7 +58,7 @@ class ComparisonHammeringViewer(ParallelHammeringViewer):
         viewer.set_texts((mujoco.mjtFontScale.mjFONTSCALE_100.value,
             mujoco.mjtGridPos.mjGRID_TOPLEFT.value,
             "\n".join(["Continuous scenes", "Environment", *names, "Enter: new grasps"]),
-            "\n".join([self.checkpoint, "Scene Candidate | Peak force | Total reward", *numbers, phase])))
+            "\n".join([self.checkpoint, "Scene Candidate | Mean successful strike force | Total reward", *numbers, phase])))
 
     def _add_env_selection_marker(self, viewer):
         # 标签与网格使用相同平移，切换所选环境时仍对应各自场景。
@@ -73,7 +67,7 @@ class ComparisonHammeringViewer(ParallelHammeringViewer):
             pos = self.offsets[i] - self.offsets[self.env_idx] + (0.0, 0.0, 0.9)
             mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_LABEL,
                 np.zeros(3), pos, np.eye(3).ravel(), np.ones(4))
-            geom.label = f"{'T' if i < 3 else 'A'}{i % 3 + 1}"
+            geom.label = f"T{i + 1}"
             viewer.user_scn.ngeom += 1
 
 
@@ -87,20 +81,17 @@ def main():
     args = parser.parse_args()
 
     saved = json.loads((args.checkpoint.parent / "run_config.json").read_text())
-    stage = saved["stage"]
     data_file = args.data_file or saved["data_file"]
-    cfg = make_env_cfg(saved["hammer_head_extra_mass"], data_file=data_file, stage=stage,
+    cfg = make_env_cfg(saved["hammer_head_extra_mass"], data_file=data_file,
         num_envs=6, split=args.split, seed=None, training=False)
     cfg.randomize_physics = False
     cfg.events.pop("physics", None)
-    cfg.visual_noise = False
     cfg.auto_reset = False
     env = ManagerBasedRlEnv(cfg, device=args.device)
     try:
         wrapper = RslRlVecEnvWrapper(env)
-        actor, critic = load_models(args.checkpoint, args.device)
-        viewer = ComparisonHammeringViewer(wrapper, actor, critic, args.spacing,
-            args.checkpoint.name)
+        actor, _ = load_models(args.checkpoint, args.device)
+        viewer = ComparisonHammeringViewer(wrapper, actor, args.spacing, args.checkpoint.name)
         with torch.inference_mode():
             viewer.run()
     finally:

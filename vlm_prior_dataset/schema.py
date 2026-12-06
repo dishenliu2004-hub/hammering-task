@@ -32,12 +32,9 @@ EPISODE_SCHEMA = object_schema(
     schema_version=STRING, episode_id=STRING,
     source=object_schema(
         collection_id=STRING, run_id=STRING, checkpoint=STRING, data_file=STRING,
-        split=dict(type="string", enum=["train", "eval"]), stage=STRING,
+        split=dict(type="string", enum=["train", "eval"]),
         reward_recipe={"type": ["string", "null"]}, episode_index=INTEGER,
         source_type=STRING, trajectory_type=STRING, tool_id=STRING, tool_family=STRING, task_family=STRING),
-    scene=object_schema(
-        scene_id=INTEGER, tool_pose_world=POSE, support_pose_world=POSE, tool_pose_in_support_frame=POSE,
-        support_geometry={"type": "object"}, camera_intrinsics=array_schema(NUMBER, 4), camera_pose_world=POSE),
     tool=object_schema(
         tool_id=STRING, tool_family=STRING, tool_subfamily=STRING, task_family=STRING, profile_id=STRING,
         graspable_part_type=STRING, functional_part_type=STRING, gripper_profile=STRING,
@@ -58,30 +55,20 @@ EPISODE_SCHEMA = object_schema(
         depth_adjustment_m=NUMBER, depth_adjustment_normalized=NUMBER),
     outcome=object_schema(**{key: NUMBER for key in OUTCOME_FIELDS},
                           strike_force_n=array_schema(NUMBER, 3)),
-    episode_metrics={"type": "object"}, visual_evidence=array_schema({"type": "object"}),
+    visual_evidence=array_schema({"type": "object"}),
     features={"type": "object"},
 )
 
 
-def extraction_schema(episode_ids=None):
-    """VLM 每批最多生成三条精简先验；统计、检索特征及验证状态由 Python 写入。"""
-    reference = STRING if episode_ids is None else dict(type="string", enum=episode_ids)
-    prior = object_schema(
-        knowledge_level=dict(type="string", enum=["tool_instance", "tool_family", "shared_geometry"]),
-        observed_pattern=STRING,
-        grasp_strategy=STRING,
-        applicability=array_schema(STRING),
-        limitations=array_schema(STRING),
-        supporting_episode_ids=dict(type="array", minItems=1, items=reference),
-        counterexample_episode_ids=dict(type="array", items=reference),
-    )
-    return object_schema(priors=dict(type="array", maxItems=3, items=prior))
-
-
 PRIOR_SCHEMA = object_schema(
-    **extraction_schema()["properties"]["priors"]["items"]["properties"],
-    schema_version=STRING, prior_id=STRING, task_family=STRING,
-    transfer_status=STRING, validation_status=STRING,
-    statistics={"type": "object"}, evidence_tool_ids=array_schema(STRING),
-    retrieval_features={"type": "object"}, generation={"type": "object"},
+    knowledge_level=dict(type="string", enum=["tool_instance", "tool_family", "shared_geometry"]),
+    observed_pattern=STRING,
+    grasp_strategy=STRING,
+    applicability=array_schema(STRING),
+    limitations=array_schema(STRING),
 )
+
+
+def extraction_schema():
+    """VLM 每批最多生成三条仅含五个字段的先验。"""
+    return object_schema(priors=dict(type="array", maxItems=3, items=PRIOR_SCHEMA))

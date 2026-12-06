@@ -1,4 +1,4 @@
-"""从映射 latent 和抓锤照片设计初始奖励，确认后启动 Teacher 奖励进化。"""
+"""从映射 latent 和抓锤照片设计初始奖励，并启动 PPO 奖励进化。"""
 
 import argparse
 import json
@@ -13,7 +13,7 @@ from visualization.keypoint_preview import save_preview
 
 from .api_client import design
 from .reward_schema import AVAILABLE_FORMULAS, AVAILABLE_TERMS, design_schema
-from .rgbd_context import hand_image_inputs
+from .rgbd_context import reward_reference_inputs
 
 ROOT = Path(__file__).resolve().parent
 
@@ -49,10 +49,13 @@ def main():
     subprocess.run([sys.executable, "-m", "mapping.export_mapping", "--data-file",
                     str(data_file), "--output", str(mapping_path)], check=True)
     mapping = json.loads(mapping_path.read_text())
-    images = hand_image_inputs(args.hand_image)
+    reference_counts, images = reward_reference_inputs(args.hand_image)
     context = {"task_id": "hammer", "description": args.description, "available_terms": AVAILABLE_TERMS,
-               "available_formulas": AVAILABLE_FORMULAS, "mapping_latent": mapping}
-    result, response_id = design(config, (ROOT / config["prompt"]).read_text(), context, images,
+               "available_formulas": AVAILABLE_FORMULAS, "mapping_latent": mapping,
+               "reference_image_counts": reference_counts}
+    prompt = (ROOT / "prompts/gripper_characteristics.md").read_text(encoding="utf-8")
+    prompt += "\n\n" + (ROOT / config["prompt"]).read_text()
+    result, response_id = design(config, prompt, context, images,
         schema=design_schema(), name="reward_design")
     candidate_index = result.pop("preview_candidate")
     save_preview(mapping, candidate_index, preview_path)
@@ -64,16 +67,15 @@ def main():
         "data_file": str(data_file), "description": args.description}
     recipe_path.write_text(json.dumps(recipe, ensure_ascii=False, indent=2) + "\n")
     print(f"三维关键点对照图：{preview_path}\n奖励配方：{recipe_path}")
-    if input("查看预览后输入 yes 开始训练，直接回车取消：").strip() == "yes":
-        with np.load(data_file) as bank:
-            extra_mass = float(bank["hammer_head_extra_mass"])
-        subprocess.run([sys.executable, "-m", "vlm_reward.reward_evolution",
-                        "--initial-recipe", str(recipe_path), "--mapping", str(mapping_path),
-                        "--data-file", str(data_file), "--output-dir", str(output), "--config", str(args.config),
-                        "--total-iterations", str(args.total_iterations),
-                        "--hammer-head-extra-mass", str(extra_mass),
-                        "--num-envs", str(args.num_envs), "--max-iterations", str(args.max_iterations),
-                        "--seed", str(args.seed), "--device", args.device], check=True)
+    with np.load(data_file) as bank:
+        extra_mass = float(bank["hammer_head_extra_mass"])
+    subprocess.run([sys.executable, "-m", "vlm_reward.reward_evolution",
+                    "--initial-recipe", str(recipe_path), "--mapping", str(mapping_path),
+                    "--data-file", str(data_file), "--output-dir", str(output), "--config", str(args.config),
+                    "--total-iterations", str(args.total_iterations),
+                    "--hammer-head-extra-mass", str(extra_mass),
+                    "--num-envs", str(args.num_envs), "--max-iterations", str(args.max_iterations),
+                    "--seed", str(args.seed), "--device", args.device], check=True)
 
 
 if __name__ == "__main__":

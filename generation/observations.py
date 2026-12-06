@@ -8,14 +8,6 @@ def privileged(env):
     return env.hammer.privileged
 
 
-def public_seed(env):
-    return env.hammer.public
-
-
-def depth(env):
-    return env.hammer.depth
-
-
 def sync_data(env, data, env_id=0):
     task = env.hammer
     scene = int(task.scene_id[env_id])

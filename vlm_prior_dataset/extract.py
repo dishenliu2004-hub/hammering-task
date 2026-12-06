@@ -3,7 +3,6 @@
 import argparse
 import json
 from pathlib import Path
-from uuid import uuid4
 
 import numpy as np
 from PIL import Image
@@ -13,7 +12,7 @@ from vlm_reward.api_client import design
 from vlm_reward.rgbd_context import image_input, rgbd_inputs
 
 from .features import (NORMALIZED_GEOMETRY, extract_features, group_episodes, representative_episodes,
-                       retrieval_features, statistics, validation_status)
+                       statistics, validation_status)
 from .schema import PRIOR_SCHEMA_VERSION, extraction_schema
 
 ROOT = Path(__file__).resolve().parent
@@ -54,7 +53,7 @@ def _round_numbers(value):
 
 
 def _extraction_context(group, batch, image_evidence):
-    """仅裁剪请求副本，共享工具和场景，保留本地完整 Episode 供知识组装。"""
+    """仅裁剪请求副本，共享工具和场景，保留本地完整 Episode。"""
     profiles, scene_indices, scenes, records = {}, {}, [], []
     for episode in batch:
         tool, source, scene = episode["tool"], episode["source"], episode["scene"]
@@ -73,7 +72,7 @@ def _extraction_context(group, batch, image_evidence):
         if scene_key not in scene_indices:
             scene_indices[scene_key] = len(scenes)
             scenes.append(dict(
-                profile_id=profile_id, stage=source["stage"], split=source["split"],
+                profile_id=profile_id, split=source["split"],
                 geometry=dict(tool["geometry_features"], **{
                     key: episode["features"][key] for key in NORMALIZED_GEOMETRY}),
                 tool_pose_in_support_frame=scene["tool_pose_in_support_frame"],
@@ -99,32 +98,11 @@ def _extraction_context(group, batch, image_evidence):
     return _round_numbers(context)
 
 
-def assemble_prior(result, by_id, generation, prior_id):
-    """每条知识的统计、覆盖工具及验证状态只根据其真实支持样本计算。"""
-    support_ids = list(dict.fromkeys(result["supporting_episode_ids"]))
-    counterexample_ids = list(dict.fromkeys(result["counterexample_episode_ids"]))
-    supporting = [by_id[episode_id] for episode_id in support_ids]
-    counters = [by_id[episode_id] for episode_id in counterexample_ids]
-    counts = statistics(supporting)
-    counts.update(supporting_count=len(supporting), counterexample_count=len(counters))
-    evidence_tools = sorted({episode["tool"]["tool_id"] for episode in supporting})
-    transferable = result["knowledge_level"] != "tool_instance"
-    return dict(
-        **{key: value for key, value in result.items() if key not in
-           ("supporting_episode_ids", "counterexample_episode_ids", "task_family")},
-        schema_version=PRIOR_SCHEMA_VERSION, prior_id=prior_id,
-        task_family=supporting[0]["source"]["task_family"],
-        supporting_episode_ids=support_ids, counterexample_episode_ids=counterexample_ids,
-        statistics=counts, evidence_tool_ids=evidence_tools,
-        validation_status=validation_status(supporting),
-        transfer_status="hypothesis" if transferable and len(evidence_tools) == 1 else "supported",
-        retrieval_features=retrieval_features(supporting), generation=generation,
-    )
-
-
 def extract(input_dir, config_file):
+    from .adapters.hammer import read_episodes
+
     config = yaml.safe_load(config_file.read_text())
-    episodes = [json.loads(line) for line in (input_dir / "episodes.jsonl").read_text().splitlines()]
+    episodes = read_episodes(input_dir / "episodes.jsonl")
     for episode in episodes:
         episode["features"] = extract_features(episode, episode["tool"]["profile"])
     groups = []
@@ -137,7 +115,6 @@ def extract(input_dir, config_file):
     episodes = [episode for group in groups for episode in group]
     manifest_path = input_dir / "knowledge_manifest.json"
     analyzed = set(json.loads(manifest_path.read_text())["analyzed_episode_ids"]) if manifest_path.exists() else set()
-    extraction_id = uuid4().hex
     prior_file = input_dir / "prior_knowledge.jsonl"
     prompt = (ROOT / config["prompt"]).read_text()
     with prior_file.open("a") as stream:
@@ -152,19 +129,14 @@ def extract(input_dir, config_file):
             batch_size = config["batch_size"] - len(history)
             for first in range(0, len(ordered), batch_size):
                 batch = history + ordered[first:first + batch_size]
-                by_id = {episode["episode_id"]: episode for episode in batch}
                 images, image_evidence = visual_inputs(batch, input_dir, config["max_images"])
                 context = _extraction_context(group, batch, image_evidence)
-                result, response_id = design(config, prompt, context, images,
-                    schema=extraction_schema(list(by_id)), name="tool_grasp_priors")
-                generation = dict(model=config["model"], response_id=response_id,
-                                  extraction_id=extraction_id, analyzed_episode_ids=list(by_id))
-                for index, item in enumerate(result["priors"]):
-                    prior_id = f"prior_{extraction_id}_{group_index}_{first}_{index}"
-                    prior = assemble_prior(item, by_id, generation, prior_id)
+                result, _ = design(config, prompt, context, images,
+                    schema=extraction_schema(), name="tool_grasp_priors")
+                for prior in result["priors"]:
                     stream.write(json.dumps(prior, ensure_ascii=False) + "\n")
                 stream.flush()
-                analyzed.update(by_id)
+                analyzed.update(episode["episode_id"] for episode in batch)
                 print(f"Extracted group={group_index}, episodes={len(batch)}, priors={len(result['priors'])}", flush=True)
     priors = [json.loads(line) for line in prior_file.read_text().splitlines()]
     manifest = dict(

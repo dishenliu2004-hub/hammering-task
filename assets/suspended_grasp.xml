@@ -1,0 +1,30 @@
+<mujoco model="suspended_grasp">
+  <option timestep="0.002" integrator="implicitfast"/>
+  <asset>
+    <model name="gripper" file="grippers/omnipicker/ominipicker.xml"/>
+    <model name="hammer" file="scenes/hammer.xml"/>
+  </asset>
+  <worldbody>
+    <light pos="0 -0.5 1" dir="0 0.5 -1" diffuse="0.65 0.65 0.65"/>
+    <light pos="-0.4 0.5 0.8" dir="0.4 -0.5 -0.5" diffuse="0.45 0.45 0.45"/>
+    <camera name="side" pos="-0.08 -0.55 0.37" xyaxes="1 0 0 0 0.036 1" fovy="40"/>
+    <camera name="top" pos="-0.08 0 0.92" fovy="40"/>
+    <camera name="opposite_oblique" pos="0.12 0.48 0.61"
+            xyaxes="-0.48 0.20 0 -0.052 -0.1248 0.2704" fovy="40"/>
+
+    <body name="gripper_mount" mocap="true" pos="0 0 0.7"/>
+    <body name="gripper_dynamic_base" pos="0 0 0.7">
+      <freejoint name="gripper_base_free"/>
+      <attach model="gripper" body="base_link" prefix="gripper_"/>
+    </body>
+    <!-- 将锤柄中心置于约 0.35 m 高处，锤柄沿世界 X 轴，锤头竖直。 -->
+    <frame pos="0 -0.035 0.15" quat="0.70710678 -0.70710678 0 0">
+      <attach model="hammer" body="Object" prefix="hammer_"/>
+    </frame>
+  </worldbody>
+  <equality>
+    <weld name="gripper_target_weld" body1="gripper_mount" body2="gripper_dynamic_base"
+          solref="0.006 1" solimp="0.95 0.99 0.001" torquescale="1"/>
+    <weld name="suspend_hammer" body1="hammer_Object" solref="0.004 1" solimp="0.99 0.999 0.001"/>
+  </equality>
+</mujoco>

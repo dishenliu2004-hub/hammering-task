@@ -25,6 +25,38 @@ from ..schema import OUTCOME_FIELDS, SCHEMA_VERSION
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def read_episodes(path):
+    """读取新格式记录，从原 bank 恢复下游计算所需的场景。"""
+    from hammer_rl.env_cfg import SCENE, hammer_scene_spec
+    from hammer_rl.vlm_grasp_selection import gripper_geometry, scene_context
+
+    episodes = [json.loads(line) for line in path.read_text().splitlines()]
+    banks, models, grippers, scenes = {}, {}, {}, {}
+    for episode in episodes:
+        data_file = episode["source"]["data_file"]
+        if data_file not in banks:
+            with np.load(data_file) as source:
+                banks[data_file] = dict(source)
+            models[data_file] = hammer_scene_spec(
+                SCENE, float(banks[data_file]["hammer_head_extra_mass"])).compile()
+        bank, model = banks[data_file], models[data_file]
+        scene_id = int(np.searchsorted(
+            bank["offsets"], episode["grasp"]["anygrasp"]["candidate_id"], side="right") - 1)
+        profile = episode["tool"]["profile"]
+        profile_key = json.dumps(profile, sort_keys=True)
+        key = (data_file, scene_id, profile_key)
+        if key not in scenes:
+            if profile_key not in grippers:
+                grippers[profile_key] = gripper_geometry(profile)
+            scene = scene_context(bank, scene_id, model, profile, grippers[profile_key])["scene"]
+            scene["support_geometry"]["normal_semantic"] = profile["support_frame"]["normal_semantic"]
+            for part, name in zip(scene["support_geometry"]["parts"], profile["support_frame"]["model_geoms"]):
+                part["type"] = int(model.geom(name).type[0])
+            scenes[key] = scene
+        episode["scene"] = scenes[key]
+    return episodes
+
+
 def _rotation(wxyz):
     return Rotation.from_quat(np.asarray(wxyz)[[1, 2, 3, 0]])
 
@@ -183,12 +215,11 @@ def collect(args):
         pairs = [(int(scene), candidate) for scene in np.flatnonzero(bank["split"] == (args.split == "eval"))
                  for candidate in range(int(bank["offsets"][scene]), int(bank["offsets"][scene + 1]))]
     episodes_count = args.episodes or len(pairs)
-    cfg = make_env_cfg(saved["hammer_head_extra_mass"], data_file=str(args.data_file), stage=saved["stage"],
+    cfg = make_env_cfg(saved["hammer_head_extra_mass"], data_file=str(args.data_file),
                        num_envs=min(args.num_envs, episodes_count), split=args.split, seed=args.seed,
                        training=False, reward_recipe=saved.get("reward_recipe"))
     cfg.randomize_physics = False
     cfg.events.pop("physics", None)
-    cfg.visual_noise = False
     cfg.recorders["terminal"] = RecorderTermCfg(func=_TerminalMetrics)
     _, home = load_gripper_home(ROOT / profile["gripper_profile"]["model_xml"])
     reference, _ = home_gripper_reference(home)
@@ -199,7 +230,7 @@ def collect(args):
     collection_id = f"{args.output_dir.name}_{uuid4().hex[:12]}"
     source = dict(collection_id=collection_id, run_id=args.output_dir.name,
                   checkpoint=str(args.checkpoint.resolve()), data_file=str(args.data_file.resolve()),
-                  split=args.split, stage=saved["stage"], reward_recipe=saved.get("reward_recipe"))
+                  split=args.split, reward_recipe=saved.get("reward_recipe"))
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
     episodes, rows, actions = [], [], []
@@ -223,7 +254,7 @@ def collect(args):
                     outcome["rotation_drift_rad"] = outcome.pop("rotation_drift")
                     outcome["strike_force_n"] = [metrics[f"strike_force_{strike}"] for strike in (1, 2, 3)]
                     outcome = {key: outcome[key] for key in (*OUTCOME_FIELDS, "strike_force_n")}
-                    episode.update(outcome=outcome, episode_metrics=metrics)
+                    episode["outcome"] = outcome
                     episode["features"] = extract_features(episode, profile)
                     episode["grasp"].update({key: episode["features"][key] for key in (
                         "grasp_region_s", "depth_adjustment_m", "depth_adjustment_normalized")})
@@ -239,8 +270,9 @@ def collect(args):
     episode_file = output / "episodes.jsonl"
     with episode_file.open("a") as stream:
         for episode in episodes:
-            stream.write(json.dumps(episode, ensure_ascii=False) + "\n")
-    history = [json.loads(line) for line in episode_file.read_text().splitlines()]
+            record = {key: value for key, value in episode.items() if key != "scene"}
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    history = read_episodes(episode_file)
     manifest = dict(
         schema_version=SCHEMA_VERSION, run_id=args.output_dir.name, **{key: source[key] for key in
         ("checkpoint", "data_file", "split")},

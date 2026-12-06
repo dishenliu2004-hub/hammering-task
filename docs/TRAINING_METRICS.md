@@ -1,37 +1,29 @@
 # 锤击强化学习训练日志指标说明
 
-本文说明 `python -m hammer_rl.train` 的训练指标、网络配置和统计口径，覆盖教师 PPO、教师向学生蒸馏和学生 PPO 微调。第 4 节给出默认的十三项人工奖励与 V2.0 奖励配方，第 6 节说明 VLM 闭环评估的逐回合反馈。网络与算法参数以对应目录的 `run_config.json` 为准。本文按项目代码及本机 mjlab 1.6.0、rsl-rl-lib 5.4.2 核对，数值边界基于有限值计算。
+本文说明 `python -m hammer_rl.train` 的 PPO 训练指标、网络配置和统计口径。第 4 节给出默认的十三项人工奖励与 V2.0 奖励配方，第 6 节说明 VLM 闭环评估的逐回合反馈。网络与算法参数以对应目录的 `run_config.json` 为准。本文按项目代码及本机 mjlab 1.6.0、rsl-rl-lib 5.4.2 核对，数值边界基于有限值计算。
 
 ## 1. 阅读日志前的统计约定
 
-### 1.1 当前网络、观测和训练阶段
+### 1.1 策略网络与观测
 
-| 阶段 | 策略网络及输入 | 价值网络与优化目标 |
-| --- | --- | --- |
-| `teacher` | `MLPModel` 使用 87 维 `privileged`，经隐藏层 `(512, 256, 128)` 输出 6 维高斯均值。 | critic 使用 87 维 `privileged`，经隐藏层 `(256, 128, 64)` 输出 1 维价值。使用 PPO。 |
-| `distill` | 学生 `CNNModel` 使用 `depth` 和 50 维 `public_seed`，教师使用上述特权 MLP。 | 固定教师，最小化学生与教师的 6 维确定性输出之间的 MSE。采集时执行学生采样动作。 |
-| `student` | 与蒸馏学生相同的 `CNNModel`，从蒸馏 checkpoint 初始化 actor。 | 独立 `CNNModel` 使用相同深度和公开观测，输出 1 维价值、无动作分布；重新通过 PPO 微调。 |
+actor 和 critic 均采用 `MLPModel`，输入 87 维 `privileged`，启用观测归一化，隐藏层使用 ELU。actor 经隐藏层 `(512, 256, 128)` 输出 6 维高斯均值。critic 经隐藏层 `(256, 128, 64)` 输出 1 维价值。
 
-学生深度输入的单样本形状为 `(1, 120, 160)`，依次经过三层卷积：通道数 `(16, 32, 32)`、卷积核 `(5, 3, 3)`、步长 `(4, 2, 2)`，无 padding、无池化。特征形状依次为 `(16, 29, 39)`、`(32, 14, 19)`、`(32, 6, 9)`。展平为 1728 维，与 50 维公开观测拼接后进入隐藏层 `(256, 128, 64)`，输出 6 维高斯均值。
+训练时，每次 reset 由 SGS 抽取场景，并绑定其中 AnyGrasp 最高分候选。Actor 对该候选输出一次局部 6D 总残差。Critic 用本次尝试的回报学习状态价值，为 PPO 提供优势基线。VLM 闭环评估和独立测试均在同一最高分起点执行 actor 的确定性均值动作。
 
-上述隐藏层和卷积层均使用 ELU。教师 actor、两个 PPO 阶段的 critic 和学生的一维公开观测均开启观测归一化；学生深度图直接进入 CNN，不通过该一维运行统计归一化器。当前没有 RNN 或跨尝试的隐藏状态。
+特权观测的前 50 维包含候选夹爪基座位姿、开度和开爪控制量、预抓位姿、手指关节位置与速度、相机位姿与内参，以及目标端面位姿。`privileged` 在此基础上追加锤子世界位姿及其相对候选位姿、锤头中心、支撑物位姿和尺寸、质量、惯量与指面摩擦。观测在决策前构造并冻结。Actor 在尝试开始时输出一次 6 维残差，与候选合成执行抓姿。A 是抬升结束后的快照，后续三次敲击及两次恢复均由固定轨迹执行。
 
-训练时，reset 先抽取场景，再从该场景的 AnyGrasp 缓存中均匀抽取一个候选。Actor 对绑定的候选输出局部 6D 残差。VLM 闭环评估使用 `--selection learned`，由当前 critic 为同场景的候选评分，再由 actor 修正得分最高的候选。`calibrate.py` 可在固定 actor 后，另行用训练集候选实际执行的总奖励校准 critic。
+策略使用 `GaussianDistribution(init_std=0.3, std_type="scalar")`：每个动作维度各有一个可学习、与状态无关的标准差，共 6 个参数，并非 6 维共用一个标量。评估入口使用策略的确定性均值输出；训练采集使用采样输出。
 
-`public_seed` 包含候选夹爪基座位姿、开度和开爪控制量、预抓位姿、手指关节位置与速度、相机位姿与内参，以及目标端面位姿。`privileged` 在此基础上追加锤子世界位姿及其相对候选位姿、锤头中心、支撑物位姿和尺寸、质量、惯量与指面摩擦。观测在决策前构造并冻结。Actor 在尝试开始时输出一次 6 维残差，与候选合成执行抓姿。A 是抬升结束后的快照，后续三次敲击及两次恢复均由固定轨迹执行。
+训练时，`make_env_cfg()` 启用锤子质量/惯量倍率 `[0.9, 1.1]`、指面摩擦倍率 `[0.8, 1.2]` 和扭簧刚度倍率 `[0.8, 1.2]` 的均匀随机化。
+上述倍率在每个环境启动时采样一次。窄指和宽指扭簧使用一个共享倍率，基于名义刚度 `0.2 N·m/rad` 得到 `0.16～0.24 N·m/rad` 的刚度，改变扭簧恢复力矩。
 
-三个阶段的策略都配置 `GaussianDistribution(init_std=0.3, std_type="scalar")`：每个动作维度各有一个可学习、与状态无关的标准差，共 6 个参数，并非 6 维共用一个标量。评估入口使用策略的确定性均值输出；训练采集使用采样输出。蒸馏的 MSE 只监督均值，不直接训练标准差。
-
-当前 `make_env_cfg()` 对教师、蒸馏和学生三个阶段均开启锤子质量/惯量倍率 `[0.9, 1.1]`、指面摩擦倍率 `[0.8, 1.2]` 和扭簧刚度倍率 `[0.8, 1.2]` 的均匀随机化；蒸馏及学生另启用深度噪声。
-每个环境在每次 reset 时为窄指和宽指扭簧采样一个共享倍率，基于名义刚度 `0.2 N·m/rad` 得到 `0.16～0.24 N·m/rad` 的刚度，改变扭簧恢复力矩。
-
-`peak_force` 记录三次有效命中评分时窗内的最大瞬时压缩法向力，单位 N；`mean_force` 是三次独立 40 ms 冲量窗口的平均力均值，单位 N；`force` 是由三次窗口平均力计算的无量纲对数评分。三者不能互换。
+`peak_force` 记录三次有效命中评分时窗内的最大瞬时压缩法向力，单位 N；`mean_force` 是成功敲击的 40 ms 窗口平均力均值，单位 N，零次成功时为 NaN；`force` 是由三次窗口平均力计算的无量纲对数评分。三者不能互换。
 
 ### 1.2 日志统计口径
 
 - **一个环境步就是一次抓取与敲击尝试**。策略输出一次 6 维抓姿残差，正常轨迹依次执行接近、闭合、抬升、搬运、挥击 1、恢复 1、挥击 2、恢复 2、挥击 3、最终卸载和撤离。一个回合包含一个环境步，`Mean episode length = 1.00`。
 - 当前场景的物理步长为 `0.002 s`，每次挥击为 100 个子步（`0.20 s`），两次恢复各 `0.50 s`，最终卸载时窗 `0.50 s`，预留撤离时间按代码取整为 `0.44 s`。完整轨迹共 `3570` 个物理子步，最长仿真时长 `T = 7.14 s`。训练在锁存掉锤的子步结算并重置该世界，每个世界的实际子步数可不同。这是**仿真时间**，与终端的采集耗时不同。
-- `Episode_Metrics/*`：除 `collect` 外，先取各回合最终缓存的指标，再对本次结束的环境求平均；因此二值指标打印为成功比例，力峰值打印为各回合峰值的平均，而不是全部回合中的最大峰值。未满足门控条件的零值也参与平均。
+- `Episode_Metrics/*`：除 `collect`、`mean_force` 外，先取各回合最终缓存的指标，再对本次结束的环境求平均；因此二值指标打印为成功比例，力峰值打印为各回合峰值的平均，而不是全部回合中的最大峰值。未满足门控条件的零值也参与平均。`mean_force` 使用整轮所有回合的三次窗口力总和除以整轮 `hit_count` 总和；不对场景或采集批次的平均力再次平均。零次成功为 NaN。
 - `Episode_Reward/*` 按已结束的尝试计算 `权重 × 同名 Episode_Metrics`。默认奖励记录十三项加权贡献，配方模式记录 `Episode_Reward/recipe`。两种模式均直接记录回合奖励，冲量积分中的 `physics_dt` 只用于计算物理量。详见第 4 节。
 - `Mean reward`、`Mean episode length`：本机 RSL-RL 的 `rewbuffer` 和 `lenbuffer` 使用最近最多 **128 个已结束回合**的滑动窗口。`Episode_*` 则来自本轮采集的回合统计。每轮采集 `num_envs × ROLLOUT_STEPS` 次尝试。
 - 下文的 `[a, b]` 包含端点，`[a, b)` 不包含右端点，`∞` 表示没有代码硬上限。表中给出的是单回合取值的边界；相应均值仍落在这些边界内。
@@ -43,7 +35,7 @@
 | `Total steps` | 当前 runner 日志累计记录的环境样本步数，包含所有并行环境。不是物理子步数，也不是更新次数。 | 非负整数，无硬上限。每轮增加 `num_envs × num_steps_per_env × GPU进程数`。单进程、128 个世界、`ROLLOUT_STEPS=1` 时，每轮增加 128。续训重新创建 logger 时，此计数从 0 开始，不能直接当作跨进程生命周期的累计步数。 |
 | `Steps per second` | 每秒处理的环境样本数，包含采集和学习耗时。 | 非负整数，无硬上限；实际打印 `int(本轮样本数 / (Collection time + Learning time))`。例如 `int(128 / (16.151 + 0.061)) = 7`。不是物理仿真频率。 |
 | `Collection time` | 本轮采集所用墙钟时间，包含策略采样、环境仿真、重置及采集阶段的记录等。 | `[0, ∞)` 秒。与并行环境数、物理子步数和设备有关，没有固定合格阈值。 |
-| `Learning time` | 本轮学习阶段所用墙钟时间；PPO 包括回报计算与网络更新，蒸馏为行为克隆更新。 | `[0, ∞)` 秒。用于评估训练开销，不直接衡量策略效果。 |
+| `Learning time` | 本轮 PPO 计算回报和更新网络所用的墙钟时间。 | `[0, ∞)` 秒。用于评估训练开销，不直接衡量策略效果。 |
 | `Mean value loss` | critic 预测价值与目标回报之间的平方误差，默认使用裁剪价值损失；对本轮各训练 epoch、mini-batch 求平均。 | `[0, ∞)`；没有通用合格阈值。量级受奖励尺度和数据分布影响，通常希望在可比较的训练条件下下降并稳定。 |
 | `Mean surrogate loss` | PPO 裁剪策略目标的负值，用于优化 actor；对本轮各 mini-batch 求平均。 | 可正、可负、可为零，无固定上下界。负值是正常情况，不是失败奖励；不能只凭它的正负判断训练成功。 |
 | `Mean entropy loss` | 虽然名称带 `loss`，实际打印的是动作分布的平均**微分熵 H**，单位 nat；不是取负后的熵正则项。 | 一般高斯微分熵可为任意实数。当前 6 维高斯、各维标准差默认限制为 `[10⁻⁶, 10⁶]`，所以代码边界约为 `[-74.3794, 91.4067]` nat。可为负；越大表示原始动作分布越分散，没有“越大越好”的固定标准。 |
@@ -54,7 +46,7 @@
 
 当前动作先逐维经过 `tanh`。前三维乘 `0.10 m`，在候选夹爪的局部坐标系内平移基座。后三维乘 `π/5 rad`，由 `quat_box_plus` 转成局部旋转并右乘到候选四元数。预抓位置沿修正后的接近轴后退 `0.10 m`。熵和 PPO 动作概率均以 `tanh` 前的高斯分布计算。
 
-`Mean value loss`、`Mean surrogate loss`、`Mean entropy loss` 只属于两个 PPO 阶段。当前 PPO 初始学习率 `3e-4`，使用 Adam 优化器。每轮执行 `5` 个 epoch，每个 epoch 划分 `4` 个 mini-batch，共 20 次梯度更新。`hammer_rl.train` 默认 128 个环境，`ROLLOUT_STEPS=1` 时每个 mini-batch 有 32 条尝试。采用自适应学习率，目标 KL 为 `0.01`，学习率调整边界为 `[1e-5, 1e-2]`。最大梯度范数为 `1.0`，优势默认在整轮采集数据上归一化。折扣 `gamma=0.99`、GAE `lam=0.95`，每步为真实终局，单步目标回报等于本次奖励。
+当前 PPO 初始学习率 `3e-4`，使用 Adam 优化器。每轮执行 `5` 个 epoch，每个 epoch 划分 `4` 个 mini-batch，共 20 次梯度更新。`hammer_rl.train` 默认 128 个环境，`ROLLOUT_STEPS=1` 时每个 mini-batch 有 32 条尝试。采用自适应学习率，目标 KL 为 `0.01`，学习率调整边界为 `[1e-5, 1e-2]`。最大梯度范数为 `1.0`，优势默认在整轮采集数据上归一化。折扣 `gamma=0.99`、GAE `lam=0.95`，每步为真实终局，单步目标回报等于本次奖励。
 
 PPO 的主要公式为：
 
@@ -69,34 +61,23 @@ L_total = L_surrogate + c_value * L_value - c_entropy * H
 
 其中 `A` 为优势，`G` 为目标回报，当前默认 `ε = 0.2`、`c_value = 1`、`c_entropy = 0.005`。日志中的熵在优化中以负号加入总损失。
 
-### 蒸馏指标
-
-蒸馏使用 `DistillationRunner`，记录 `Mean behavior loss`，对应 TensorBoard 的 `Loss/behavior`：
-
-```text
-L_behavior = mean((μ_student(depth, public_seed) - μ_teacher(privileged))²)
-```
-
-均值覆盖采集样本和 6 个动作分量，再对本轮各次学习求平均；范围为 `[0, ∞)`。该误差位于 `tanh` 前的动作空间，没有米、弧度或力的单位，越小表示学生均值越接近教师均值。当前使用 MSE、学习率 `3e-4`、每轮 `5` 个学习 epoch、`gradient_length=1`、最大梯度范数 `1.0`。此阶段没有 PPO 的价值、策略代理或熵损失；任务奖励仍记录，但不用于蒸馏梯度优化。
-
 ### 终端名称与 TensorBoard 标签
 
 当前终端仅保留迭代编号、`Episode_Reward/*`、`Train/total_reward`、损失、`Total steps` 和 `Iteration time`；下表其余指标仍写入 TensorBoard。
 
 | 终端名称 | TensorBoard 标签 | 适用阶段 |
 | --- | --- | --- |
-| `Mean value loss` / `Mean surrogate loss` / `Mean entropy loss` | `Loss/value` / `Loss/surrogate` / `Loss/entropy` | 教师、学生 PPO |
-| `Mean behavior loss` | `Loss/behavior` | 蒸馏 |
-| 学习率（终端没有单独一行） | `Loss/learning_rate` | 全部阶段 |
-| `Mean action std` | `Policy/mean_std` | 全部阶段；蒸馏对应学生分布 |
-| `Mean reward` / `Mean episode length` | `Train/mean_reward` / `Train/mean_episode_length` | 全部阶段 |
-| `Train/total_reward` | 同名 | 全部阶段 |
-| `Steps per second` / `Collection time` / `Learning time` | `Perf/total_fps` / `Perf/collection_time` / `Perf/learning_time` | 全部阶段 |
-| `Episode_Metrics/*` / `Episode_Reward/*` / `Episode_Termination/*` | 与终端名称相同 | 全部阶段 |
-| `Curriculum/scene_sgs/sgs_mean_success` | 同名 | 仅教师训练，已有历史的训练场景近期完整成功率的均值 |
-| `Curriculum/scene_sgs/sgs_mean_probability` | 同名 | 仅教师训练，训练场景采样概率的均值 |
-| `Curriculum/scene_sgs/sgs_min_probability` / `Curriculum/scene_sgs/sgs_max_probability` | 同名 | 仅教师训练，训练场景采样概率的最小值与最大值 |
-| `Curriculum/scene_sgs/sgs_observed_scenes` | 同名 | 仅教师训练，已有完成回合历史的训练场景数 |
+| `Mean value loss` / `Mean surrogate loss` / `Mean entropy loss` | `Loss/value` / `Loss/surrogate` / `Loss/entropy` | PPO |
+| 学习率（终端没有单独一行） | `Loss/learning_rate` | PPO |
+| `Mean action std` | `Policy/mean_std` | PPO |
+| `Mean reward` / `Mean episode length` | `Train/mean_reward` / `Train/mean_episode_length` | PPO |
+| `Train/total_reward` | 同名 | PPO |
+| `Steps per second` / `Collection time` / `Learning time` | `Perf/total_fps` / `Perf/collection_time` / `Perf/learning_time` | PPO |
+| `Episode_Metrics/*` / `Episode_Reward/*` / `Episode_Termination/*` | 与终端名称相同 | PPO |
+| `Curriculum/scene_sgs/sgs_mean_success` | 同名 | 仅训练，已有历史的训练场景近期完整成功率的均值 |
+| `Curriculum/scene_sgs/sgs_mean_probability` | 同名 | 仅训练，训练场景采样概率的均值 |
+| `Curriculum/scene_sgs/sgs_min_probability` / `Curriculum/scene_sgs/sgs_max_probability` | 同名 | 仅训练，训练场景采样概率的最小值与最大值 |
+| `Curriculum/scene_sgs/sgs_observed_scenes` | 同名 | 仅训练，已有完成回合历史的训练场景数 |
 
 上述曲线的默认横轴是 runner 更新编号 `it`，从 0 开始，续训会恢复更新编号；`Train/mean_reward/time` 和 `Train/mean_episode_length/time` 则使用当前 logger 累计的采集与学习墙钟秒数。`Total steps` 仅在终端打印，不是同名 TensorBoard 标量。
 
@@ -131,10 +112,10 @@ L_behavior = mean((μ_student(depth, public_seed) - μ_teacher(privileged))²)
 | `valid_strike` | 三次中是否至少一次有效命中，锁存后不清零。 | `{0,1}` | 不是三次完整成功标志 |
 | `hit_count` | 三次中已有效命中的次数。 | `{0,1,2,3}` | `hit_count = 3 × hit_progress` |
 | `impact_impulse` | 三次独立窗口的法向冲量之和 `J_1 + J_2 + J_3`，单位 N·s。 | `[0,∞)` | 默认奖励使用综合 `force`，V2.0 配方也可选此指标 |
-| `mean_force` | `(F_1 + F_2 + F_3) / 3`，单位 N。 | `[0,∞)` | 三次固定窗口平均力的算术均值，未命中零值参与；不是峰值或实际接触时长内的均值 |
+| `mean_force` | `(F_1 + F_2 + F_3) / hit_count`，单位 N。 | `[0,∞)` 或 NaN | 单回合按成功次数平均，零次成功为 NaN；跨回合先汇总力度与成功次数再相除 |
 | `strike_force_1` / `strike_force_2` / `strike_force_3` | 各次首次有效命中后的冲量除以固定窗口时长：`F_i = J_i / (N_window × physics_dt)`，单位 N。 | 各为 `[0,∞)` | 默认分母均为 40 ms；未命中为零，提前撤离也不缩短分母 |
 | `seat_closure` / `seat_lift` / `seat_before_swing` | 闭合/抬升/挥击前时刻末尾五个连续 250 Hz 采样帧是否有效顶靠；各自无抬升门控，加入 wrap 时分别由 L/L/G 门控。 | 各为 `{0,1}` | 作为 wrap 的组成项，不单独加权 |
-| `collect` | 子步收集函数返回当前累计 `mean_force`，框架先对整次尝试的物理子步求平均，再对回合平均，单位 N。 | `[0,∞)` | 包含挥击前的零值；不等于最终 mean_force、peak_force 或实际接触期间的平均力 |
+| `collect` | 子步收集函数返回当前 `(F_1 + F_2 + F_3) / 3`，框架先对整次尝试的物理子步求平均，再对回合平均，单位 N。 | `[0,∞)` | 保留原有时间诊断口径，包含挥击前的零值；独立于 mean_force，不等于成功敲击平均力、peak_force 或实际接触期间的平均力 |
 
 加载奖励配方时，A 时刻还会记录以下抓取特征。它们同时写入训练 metrics 与评估 NPZ。
 
@@ -224,7 +205,7 @@ J_i ← J_i + F_n × physics_dt
 F_i = J_i / (N_window × physics_dt)
 impact_impulse = J_1 + J_2 + J_3
 strike_force_i = F_i
-mean_force = (F_1 + F_2 + F_3) / 3
+mean_force = (F_1 + F_2 + F_3) / hit_count  # 零次成功为 NaN
 ```
 
 首次有效命中当前子步计入，窗口内接触中断后恢复可继续积分，窗口不会重新计时。窗口允许跨入恢复或最终卸载段，但恢复后期不能创建新的该次命中事件；不对整段卸载或撤离积分。提前撤离或掉落可能截断积分，分母仍为固定 40 ms，不缩短为实际接触时间。保留的 `impulse_scale = 1.0 N·s` 不参与当前力度奖励或 SGS，也不是成功阈值。
@@ -302,7 +283,7 @@ R = 2 capture + 3 lift_progress + 10 lift_success + 5 grasp_before_swing
 | `Curriculum/scene_sgs/sgs_observed_scenes` | 有完成回合历史的训练场景数。 | 整数 `[0,N]`；同场景的并行完成回合全部计入最近 100 条历史。 |
 | `Episode_Termination/attempt_complete` | 提交给 runner 的每批真实终局样本数，含掉锤与走完轨迹的尝试。 | 每批 N 条，一轮提交 `ROLLOUT_STEPS` 批，当前默认 1 批。 |
 
-教师从第一次 reset 起开放全部训练场景，reset 仍只从离线连续稳定位姿缓存抽样。课程在 reset 事件和动作评分清零前读取旧 `scene_id` 及最终 `task_success`，每个训练场景单独保存最近 100 条二值成功历史；评估场景不累计历史。场景成功率 `p_i` 为历史均值，无历史时以 0.5 计算优先级。首次更新前在训练场景间均匀采样，此后按每 N 个已完成尝试计一批，每 10 批更新一次，无额外热身。
+训练从第一次 reset 起开放全部训练场景，reset 仍只从离线连续稳定位姿缓存抽样。课程在 reset 事件和动作评分清零前读取旧 `scene_id` 及最终 `task_success`，每个训练场景单独保存最近 100 条二值成功历史；评估场景不累计历史。场景成功率 `p_i` 为历史均值，无历史时以 0.5 计算优先级。首次更新前在训练场景间均匀采样，此后按每 N 个已完成尝试计一批，每 10 批更新一次，无额外热身。
 
 默认 `t=0.0`、`kappa=1.0`、`T=1.0`、`eps=1e-4`、`uniform_mix=0.2`，仅在训练场景间计算 `w_i = (p_i+eps)^(kappa*t) × (1-p_i+eps)^(kappa*(1-t))`、`logit_i = log(max(w_i,eps)+eps)/T`，再用 `q_adaptive = softmax(logit)` 得到自适应概率，最终 `q_i = 0.8 × q_adaptive_i + 0.2/N_train`。成功率越接近 0，场景优先级越高。忽略数值处理项时，80% 的采样概率按失败率分配，其余 20% 均匀分配给全部训练场景。VLM 闭环用 `--split train` 训练，反馈评估场景的采样权重为零。SGS 使用 `task_success` 历史，参数以 `run_config.json` 的 `scene_sgs` 为准。checkpoint 的 `infos["scene_sgs"]` 保存逐场景历史、按训练场景行号递增顺序排列的概率及完成批次计数。切换配方时，闭环通过 `--resume` 恢复该状态并追加 PPO 更新。
 
@@ -312,33 +293,37 @@ R = 2 capture + 3 lift_progress + 10 lift_success + 5 grasp_before_swing
 
 - 对同一批次、相同样本，应满足 `task_success ≤ hit_progress ≤ valid_strike ≤ grasp_before_swing ≤ lift_success`，且 `hit_count = 3 × hit_progress`。valid_strike 是至少一次命中的比例，task_success 是三次均命中且最终仍有效持锤的比例，hit_progress 是三次敲击机会中的有效命中比例。抬升成功率高而挥击前有效抓持低，说明搬运过程中发生掉落锁存或挥击前时刻失去双侧接触；不能仅凭这两个均值确定具体原因。
 - `peak_force` 是包含失败和未命中零值的平均有效峰值，同时受命中率和命中力度影响。若同批次 `mean(valid_strike) > 0`，可用 `mean(peak_force) / mean(valid_strike)` 查看命中回合的平均峰值；更准确的结果应从逐回合 NPZ 按 `valid_strike == 1` 筛选计算。
-- `mean_force = mean(strike_force_1, strike_force_2, strike_force_3)`，且当前固定窗口下 `impact_impulse = 0.04 × (strike_force_1 + strike_force_2 + strike_force_3)`；这些线性关系对同批次日志均值也成立。单回合至少一次有效命中时 mean_force 为正，但它不是成功命中时的条件均值。若同批次 `mean(hit_count) > 0`，可用 `3 × mean(mean_force) / mean(hit_count)` 计算所有有效命中次数上的窗口平均力均值，勿将其解释为峰值或接触期间的平均力。
+- `mean_force = sum(strike_force_1 + strike_force_2 + strike_force_3) / sum(hit_count)`，其中求和覆盖当前统计组的全部回合。零次成功为 NaN；不能对各回合均力直接求平均。中位数、p90 和最大值描述有效回合均力的分布，忽略 NaN。当前固定窗口下仍有 `impact_impulse = 0.04 × (strike_force_1 + strike_force_2 + strike_force_3)`；mean_force 不是峰值或实际接触期间的平均力。历史产物不迁移，新日志和评估结果使用新口径。
 - `force` 同时受未命中零值、固定窗口平均、对数压缩和单回合最弱一次影响。即使 peak_force 较大，force 仍可能较小。应同时观察 strike_force_1/2/3、hit_progress、drop 和 task_success，不能仅用 force 判断物理冲击大小。
 - `translation_drift` 和 `rotation_drift` 是参考基准与挥击前实际相对位姿的差值，包含失败回合；人工奖励基准是初始抓取关系，VLM 配方基准仍为闭合结束状态。平移单位是 m、旋转单位是 rad，较大的漂移均值需要结合逐回合分布和回放判断；这两项不表示过程最大漂移，与旧人工奖励评估结果的含义不同。
 - `wrap`、`stability`、`force` 是连续评分；例如 `stability=0.2` 不表示稳定成功率为 20%。stability 在第一次挥击前冻结，因此可以与后续 drop 同时为正；这不是日志矛盾。hit_progress 和 recovery_hold 分别是三个、两个二值事件的均值，分别描述命中机会和恢复机会的成功比例；不代表完整回合成功率。`seat_*` 的均值也只是各时点的顶靠比例。
-- 教师课程概率更新会改变采样分布，更新附近奖励或成功率回落不一定表示策略退化。蒸馏时应同时看 `Loss/behavior` 和实际任务指标；模仿误差下降不保证命中率同步上升。
-- `evaluate.py` 默认使用名义物理参数和无噪深度，可用 `--noise` 开启深度噪声。`--policy zero` 执行已绑定的候选位姿，`--policy trained` 使用 actor 的确定性均值残差。`--selection all` 逐候选评估，`sdk` 绑定每场景 SDK 最高分候选，`learned` 由 critic 在每场景内选出最高分候选。
+- 课程概率更新会改变采样分布，更新附近奖励或成功率回落不一定表示策略退化。
+- `evaluate.py` 默认使用名义物理参数。`--policy zero` 执行已绑定的候选位姿，`--policy trained` 使用 actor 的确定性均值残差。每场景使用 SDK 最高分候选，默认 `--selection sdk`。
 
 范围和换算关系假设原始指标为有限值。底层奖励管理器会将非有限的加权奖励项置零，而训练 wrapper 直接读取指标日志；若原始指标出现 NaN/Inf，则加权日志与实际 reward 可能不再满足上述等式，应结合原始状态排查。
 
 ### 6.1 VLM 闭环的评估输出
 
-每阶段训练结束后，调度器用该阶段按训练总奖励选出的 `model_best.pt` 执行 `--split eval --policy trained --selection learned --episodes 0 --headless`，下一阶段也从该最佳模型续训。`--episodes 0` 在该选择模式下评估所有 `eval` 场景，每场景执行一次。评估从 checkpoint 同目录的 `run_config.json` 读取当轮配方和锤头额外质量。该划分参与奖励修正，独立测试可使用 `hammer_rl.prepare --test-set` 生成的另一份缓存。 [闭环调度器](../vlm_reward/reward_evolution.py) · [评估入口](../hammer_rl/evaluate.py)
+每阶段训练结束后，调度器用该阶段按训练总奖励选出的 `model_best.pt` 执行 `--split eval --policy trained --selection sdk --episodes 0 --headless`，下一阶段也从该最佳模型续训。`--episodes 0` 在该选择模式下评估所有 `eval` 场景，每场景执行一次。评估从 checkpoint 同目录的 `run_config.json` 读取当轮配方和锤头额外质量。该划分参与奖励修正，独立测试可使用 `hammer_rl.prepare --test-set` 生成的另一份缓存。 [闭环调度器](../vlm_reward/reward_evolution.py) · [评估入口](../hammer_rl/evaluate.py)
 
 | 阶段输出 | 内容 |
 | --- | --- |
-| `feedback_vN/metrics.npz` | 按回合保存 `scene_id`、`candidate_id`、实际 `reward`、终局原始指标，以及 `learned` 模式下的 `predicted_score`。 |
+| `feedback_vN/metrics.npz` | 按回合保存 `scene_id`、`candidate_id`、实际 `reward`、终局原始指标，以及相对缓存候选的 `residual`（局部平移三维，单位米，局部轴角三维，单位弧度）。 |
 | `feedback_vN/frames/*.png` | 回放本轮阶段进展最低和最高的代表性尝试，保存 `closure_end`、`lift_end`、`swing_start`、`swing_end` 四个阶段。 |
 | `feedback_vN/frames/index.json` | 每张图的 `episode`、`scene_id`、`candidate_id`、`stage`、`file`，以及回放终局的抓取与任务指标。`episode` 对应 NPZ 中从 0 开始的行号。 |
+| `feedback_vN/bionic_frames/` | 等距选取的 10 次悬空抓取各有三张闭合末帧照片，`index.json` 记录对应的评估行、候选和视角。 |
+| `feedback_vN/evaluation.json` | 当前轮次、两方向文字评价 `bionic` / `task`、原始任务参数 `task_metrics`、模型与响应 ID，以及逐轮历史 `history`。 |
 
-反思请求从 NPZ 读取仿生抓取指标与动态任务指标，按整个反馈集计算 `mean`、`median` 和 `p90`，并发送逐回合数组、图像索引及图像。接触和承托诊断可结合 `capture`、`wrap`、`seat_*` 与四阶段图像，动态表现以 `task_success`、`hit_progress`、各次 `strike_force_*`、漂移、掉落及恢复等原始字段为依据。 [反思提示词](../vlm_reward/prompts/reward_reflection.md)
+每轮只用一次反思 VLM 请求依次完成仿生评价、任务评价和奖励修正。仿生评价沿用原始人手照片与悬空抓取三视图的对照方法；任务评价只使用 `evaluation.task_metrics` 中的完整任务完成率 `task_success` 和成功敲击平均力度 `mean_force`，与 `evaluation.history` 中各轮的同名参数比较，说明优点、不足和变化。首轮作为比较基线，不输出数值评分、综合分、Pareto 或推荐轮次。奖励修正阶段仍读取整个反馈集的 `stability`、`task_success`、`mean_force` 统计、逐回合值和动态任务关键帧。[反思提示词](../vlm_reward/prompts/reward_reflection.md)
+
+`task_metrics.task_success` 为完整反馈集的 `task_success` 均值，`task_metrics.mean_force` 沿用三次窗口力总和除以有效命中总次数的口径，单位 N，零次有效命中时保留 NaN。外循环不再计算原有的 10 N 封顶归一化和三目标指数评分；训练奖励中的已有公式保持不变。末轮也保存统一评价，但不保存返回的新配方或继续训练。
 
 ## 7. 实现依据
 
 - 默认奖励、指标与课程注册。 [环境配置](../hammer_rl/env_cfg.py)
 - 候选局部残差合成、固定轨迹、阶段门控、接触包络与敲击力。 [动作与子步指标](../generation/actions.py) · [包络和顶靠判据](../generation/enclosure.py)
 - 配方执行、终止条件与课程状态。 [奖励执行器](../generation/rewards.py) · [终止条件](../generation/terminations.py) · [课程逻辑](../generation/curriculum.py)
-- 87/50 维观测、冻结深度与随机化。 [观测读取](../generation/observations.py) · [重置与观测构造](../generation/resets.py)
-- 网络、PPO 与蒸馏配置，按终局样本汇总训练日志和续训。 [网络与算法配置](../hammer_rl/rl_cfg.py) · [训练入口](../hammer_rl/train.py)
-- 候选评分、确定性残差、逐回合评估和闭环产物组织。 [候选推理](../hammer_rl/inference.py) · [评估入口](../hammer_rl/evaluate.py) · [项目框架说明](human_guided_dynamic_grasp_framework.md)
-- 本机框架源码位于 `/home/ubuntu20/anaconda3/envs/hammer/lib/python3.11/site-packages/` 下：`mjlab/managers/{metrics,reward,termination}_manager.py` 定义底层日志聚合；`mjlab/rl/config.py` 定义 PPO 默认值；`rsl_rl/utils/logger.py` 定义吞吐、128 回合滑动窗口与打印；`rsl_rl/algorithms/{ppo,distillation}.py`、`rsl_rl/models/{mlp_model,cnn_model}.py`、`rsl_rl/modules/{distribution,cnn}.py` 定义损失、网络、熵与标准差边界。
+- 87 维特权观测与物理随机化。 [观测读取](../generation/observations.py) · [重置与观测构造](../generation/resets.py)
+- 策略网络与 PPO 配置，按终局样本汇总训练日志和续训。 [网络与算法配置](../hammer_rl/rl_cfg.py) · [训练入口](../hammer_rl/train.py)
+- 策略权重加载、确定性残差、逐场景评估和闭环产物组织。 [候选推理](../hammer_rl/inference.py) · [评估入口](../hammer_rl/evaluate.py) · [项目框架说明](human_guided_dynamic_grasp_framework.md)
+- 本机框架源码位于 `/home/ubuntu20/anaconda3/envs/hammer/lib/python3.11/site-packages/` 下：`mjlab/managers/{metrics,reward,termination}_manager.py` 定义底层日志聚合；`mjlab/rl/config.py` 定义 PPO 默认值；`rsl_rl/utils/logger.py` 定义吞吐、128 回合滑动窗口与打印；`rsl_rl/algorithms/ppo.py`、`rsl_rl/models/mlp_model.py`、`rsl_rl/modules/distribution.py` 定义损失、网络、熵与标准差边界。

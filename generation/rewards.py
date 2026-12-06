@@ -7,6 +7,11 @@ def score(env, name):
     return env.action_manager.get_term("grasp").values[name]
 
 
+def mean_strike_force(values):
+    """按成功敲击次数汇总 NumPy 或 Torch 指标；零次成功的结果为 NaN。"""
+    return sum(values[f"strike_force_{i}"].sum() for i in (1, 2, 3)) / values["hit_count"].sum()
+
+
 def force_mean_min(forces, alpha, force_ref_n):
     scaled = torch.log1p(forces / force_ref_n)
     return alpha * scaled.mean(dim=-1) + (1 - alpha) * scaled.amin(dim=-1)

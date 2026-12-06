@@ -2,12 +2,11 @@
 加载训练权重，在原生 MuJoCo 窗口中按网格并行演示独立锤击环境。
 
 python -m visualization.parallel_hammering \
-  --checkpoint weight/hammer_rl/runs/teacher/formal_01/model_2350.pt \
+  --checkpoint weight/hammer_rl/runs/formal_01/model_2350.pt \
   --num-envs 64
 """
 
 import argparse
-from dataclasses import asdict
 import json
 import math
 from pathlib import Path
@@ -17,11 +16,11 @@ import mujoco
 import numpy as np
 import torch
 from mjlab.envs import ManagerBasedRlEnv
-from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
+from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.viewer.native import NativeMujocoViewer
 
 from hammer_rl.env_cfg import make_env_cfg
-from hammer_rl.rl_cfg import ppo_cfg
+from hammer_rl.inference import load_models
 
 
 class ParallelHammeringViewer(NativeMujocoViewer):
@@ -85,23 +84,16 @@ def main():
     args = parser.parse_args()
 
     saved = json.loads((args.checkpoint.parent / "run_config.json").read_text())
-    stage = saved["stage"]
     cfg = make_env_cfg(saved["hammer_head_extra_mass"],
-        data_file=args.data_file or saved["data_file"], stage=stage,
+        data_file=args.data_file or saved["data_file"],
         num_envs=args.num_envs, split=args.split, seed=args.seed, training=False)
     cfg.randomize_physics = False
     cfg.events.pop("physics", None)
-    cfg.visual_noise = False
     env = ManagerBasedRlEnv(cfg, device=args.device)
     try:
         wrapper = RslRlVecEnvWrapper(env)
-        runner = MjlabOnPolicyRunner(wrapper,
-            asdict(ppo_cfg("teacher" if stage == "teacher" else "student")),
-            log_dir=None, device=args.device)
-        loaded = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
-        actor = loaded["student_state_dict"] if stage == "distill" else loaded["actor_state_dict"]
-        runner.alg.load({"actor_state_dict": actor}, {"actor": True}, strict=True)
-        viewer = ParallelHammeringViewer(wrapper, runner.get_inference_policy(), args.spacing)
+        actor, _ = load_models(args.checkpoint, args.device, with_critic=False)
+        viewer = ParallelHammeringViewer(wrapper, actor, args.spacing)
         with torch.inference_mode():
             viewer.run()
     finally:

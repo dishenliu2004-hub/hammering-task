@@ -56,7 +56,7 @@ def design_schema():
 
 
 def reflection_schema():
-    return _recipe_schema(mapping_prior={
+    schema = _recipe_schema(mapping_prior={
         "type": "object", "additionalProperties": False,
         "required": ["u_mean_RL", "u_sigma_RL", "closing_axis_O"], "properties": {
             "u_mean_RL": {"type": "number"},
@@ -65,3 +65,10 @@ def reflection_schema():
                                "items": {"type": "number"}},
         },
     })
+    schema["properties"] = {"evaluation": {
+        "type": "object", "additionalProperties": False,
+        "required": ["bionic", "task"], "properties": {
+            name: {"type": "string", "maxLength": 300} for name in ("bionic", "task")},
+    }, **schema["properties"]}
+    schema["required"].insert(0, "evaluation")
+    return schema

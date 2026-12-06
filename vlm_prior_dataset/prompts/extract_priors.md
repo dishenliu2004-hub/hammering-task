@@ -16,15 +16,14 @@
    limitations 最多 2 项，只保留关键例外、证据限制和迁移边界。各项使用短语，字段间避免复述。
    不展开物理机制和迁移论述，不复述案例编号、数值清单或 Python 已计算的统计；
    数值阈值仅在有证据且操作确实需要时保留。
-5. supporting_episode_ids 和 counterexample_episode_ids 完整列出本批次与该条规律相关的证据，
-   不为压缩篇幅任意删减 ID；反例仅在本批次存在时引用，没有时为空数组并在 limitations 说明限制。
+5. 每条知识仅输出 knowledge_level、observed_pattern、grasp_strategy、applicability、limitations。
+   本批次没有相关反例时，在 limitations 说明证据限制。
 
 约束：
 - knowledge_level 为 tool_instance、tool_family、shared_geometry，按真实适用范围选择。
 - 几何相似但尚未验证的迁移只能作为假设，并在 limitations 标明；只有一种工具时，
   不得声称经过其他工具实验验证。
-- 所有 ID 只能引用本次提供的 Episode；同一 ID 不得同时作为该规律的支持与反例。
-- 不生成成功率、深度中位数或其他统计字段；逐条统计、验证状态由 Python 按支持案例写入。
+- 不输出案例 ID、成功率、深度中位数或其他元数据字段。
 - group_statistics 是整组背景，batch_statistics 是当前请求；不能把整组统计当成每条知识统计。
 - Episode 的 scene_ref 是 scenes 数组的零起始索引；场景通过 profile_id 引用 profiles 中的工具说明。
   geometry、工具相对支撑位姿和支撑几何由同场景案例共享；阶段与划分见场景的 stage、split。
