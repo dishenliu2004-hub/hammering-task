@@ -19,7 +19,8 @@ from mjlab.sensor import ContactSensorCfg, ContactMatch
 from mjlab.sim import MujocoCfg, SimulationCfg
 
 from generation.hammer_inertia import add_head_mass
-from generation.actions import GraspResidualActionCfg, attempt_substeps, collect_attempt
+from generation.measurements import measured_value
+from generation.actions import SHAPING_SCORES, GraspResidualActionCfg, attempt_substeps, collect_attempt
 from generation import observations, rewards, resets, terminations, curriculum
 
 SCENE = Path(__file__).resolve().parents[1] / "assets/scenes/scene.xml"
@@ -30,6 +31,7 @@ class HammerEnvCfg(ManagerBasedRlEnvCfg):
     data_file: str = "weight/hammer_rl/reset_bank_ab_256.npz"
     split: str = "train"
     reward_recipe: dict | None = None
+    record_shaping_scores: bool = True
 
     randomize_physics: bool = False
     # 质量/惯量、指面摩擦与扭簧刚度相对名义值的随机倍率。
@@ -79,7 +81,7 @@ def _attach_scene(spec: mujoco.MjSpec, hammer_head_extra_mass=0.0) -> None:
 
 def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/reset_bank_ab_256.npz",
                  num_envs=128, split="train", seed=42,
-                 training=True, reward_recipe=None) -> HammerEnvCfg:
+                 training=True, reward_recipe=None, record_shaping_scores=False) -> HammerEnvCfg:
     # 使用总场景编译后的物理步长。
     model = mujoco.MjModel.from_xml_path(str(SCENE))
     opt = model.opt
@@ -117,7 +119,20 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
         "scene": EventTermCfg(func=resets.reset_scene, mode="reset"),
     }
 
+    loaded_recipe = json.loads(Path(reward_recipe).read_text()) if reward_recipe is not None else None
+    if loaded_recipe is not None:
+        from vlm_reward.program import last_reward, program_reward
+
+        reward_terms = {"vlm": RewardTermCfg(func=program_reward, weight=1.0)}
+    else:
+        reward_terms = {name: RewardTermCfg(func=rewards.score, weight=weight, params={"name": name})
+                        for name, weight in zip(("capture", "lift_progress", "lift_success", "grasp_before_swing",
+                            "wrap", "orientation", "distance", "stability", "force",
+                            "hit_progress", "recovery_hold", "task_success", "drop"),
+                            (2, 3, 10, 5, 3, 2, 5, 30, 20, 30, 20, 100, -30))}
+
     cfg = HammerEnvCfg(data_file=str(data_file), split=split, seed=seed, randomize_physics=True,
+        reward_recipe=loaded_recipe, record_shaping_scores=loaded_recipe is None or record_shaping_scores,
         scene=SceneCfg(num_envs=num_envs, sensors=sensors,
             spec_fn=partial(_attach_scene, hammer_head_extra_mass=hammer_head_extra_mass)),
         sim=SimulationCfg(nconmax=64, njmax=512, contact_sensor_maxmatch=4,
@@ -129,16 +144,11 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
         observations={
             "privileged": ObservationGroupCfg(terms={"initial": ObservationTermCfg(func=observations.privileged)}),
         },
-        # 一次抓姿决策的阶段、质量、冲量与完整成功奖励。
-        rewards={name: RewardTermCfg(func=rewards.score, weight=weight, params={"name": name})
-                 for name, weight in zip(("capture", "lift_progress", "lift_success", "grasp_before_swing",
-                     "wrap", "orientation", "distance", "stability", "force",
-                     "hit_progress", "recovery_hold", "task_success", "drop"),
-                     (2, 3, 10, 5, 3, 2, 5, 30, 20, 30, 20, 100, -30))},
+        rewards=reward_terms,
         terminations={"attempt_complete": TerminationTermCfg(func=terminations.attempt_complete)},
         # 子步收集快照和平均力，回合末记录最终指标。
         metrics={"collect": MetricsTermCfg(func=collect_attempt, per_substep=True),
-                 **{name: MetricsTermCfg(func=rewards.score, params={"name": name}, reduce="last")
+                 **{name: MetricsTermCfg(func=measured_value, params={"name": name}, reduce="last")
                     for name in ("capture", "lift_progress", "lift_success", "wrap", "orientation", "distance", "stability", "force",
                         "impact_impulse", "task_success", "drop",
                         "translation_drift", "rotation_drift", "mean_force", "valid_strike",
@@ -151,11 +161,9 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
                                                    params=curriculum.SGS_PARAMS.copy())}
                    if training else {},
     )
-    if reward_recipe is not None:
-        cfg.reward_recipe = json.loads(Path(reward_recipe).read_text())
-        cfg.rewards = {"recipe": RewardTermCfg(func=rewards.recipe, weight=1.0)}
-        cfg.metrics.update({name: MetricsTermCfg(func=rewards.score,
-            params={"name": name}, reduce="last")
-            for name in ("prior_region", "prior_axis", "grasp_u_rl", "grasp_axis_cos2")})
-        cfg.metrics["recipe"] = MetricsTermCfg(func=rewards.recipe, reduce="last")
+    if loaded_recipe is not None:
+        if not cfg.record_shaping_scores:
+            for name in SHAPING_SCORES:
+                del cfg.metrics[name]
+        cfg.metrics["vlm"] = MetricsTermCfg(func=last_reward, reduce="last")
     return cfg

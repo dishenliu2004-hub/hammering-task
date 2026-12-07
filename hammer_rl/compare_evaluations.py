@@ -51,8 +51,7 @@ def main():
             "--output", str(result_path)]
         if selection == "vlm_prior":
             command += ["--knowledge", str(args.knowledge), "--vlm-config", str(args.vlm_config),
-                        "--vlm-concurrency", str(args.vlm_concurrency),
-                        "--vlm-output-dir", str(output_dir / "vlm_prior")]
+                        "--vlm-concurrency", str(args.vlm_concurrency)]
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL if selection == "sdk" else None)
         with np.load(result_path) as source:
             results = dict(source)

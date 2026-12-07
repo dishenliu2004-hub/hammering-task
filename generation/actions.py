@@ -18,6 +18,7 @@ from .rewards import force_mean_min
 
 DT = 0.02
 NUM_STRIKES = 3
+SHAPING_SCORES = ("lift_progress", "wrap", "orientation", "distance", "stability", "force")
 PRE_SWING_MOVE_DURATIONS = (0.1, 0.1, 0.5, 0.4, 3.0)
 PRE_SWING_HOLD_DURATION = 0.5
 
@@ -163,18 +164,14 @@ class GraspResidualAction(ActionTerm):
             "seat_closure", "seat_lift", "seat_before_swing", "peak_force",
             "hit_progress", "recovery_hold", "hit_count",
             "strike_force_1", "strike_force_2", "strike_force_3")}
-        if env.cfg.reward_recipe is not None:
-            prior = env.cfg.reward_recipe["mapping_prior"]
-            self.prior_u = self._raw_action.new_tensor([prior["u_mean_RL"], prior["u_sigma_RL"]])
-            self.prior_axis = self._raw_action.new_tensor(prior["closing_axis_O"])
-            self.values.update({name: torch.zeros(env.num_envs, device=self.device)
-                                for name in ("prior_region", "prior_axis", "grasp_u_rl", "grasp_axis_cos2")})
+        if not env.cfg.record_shaping_scores:
+            for name in SHAPING_SCORES:
+                del self.values[name]
         self.grasp_valid = torch.zeros(env.num_envs, dtype=torch.bool, device=self.device)
         self.relative_closure_pos = torch.zeros((env.num_envs, 3), device=self.device)
         self.relative_closure_quat = self.identity.clone()
         self.relative_initial_pos = torch.empty_like(self.relative_closure_pos)
         self.relative_initial_quat = torch.empty_like(self.identity)
-        self.swing_observed = torch.zeros_like(self.grasp_valid)
         self.dropped = torch.zeros_like(self.grasp_valid)
         self.lost_contact_steps = torch.zeros(env.num_envs, dtype=torch.long, device=self.device)
         self.hold_steps = torch.zeros_like(self.lost_contact_steps)
@@ -209,6 +206,12 @@ class GraspResidualAction(ActionTerm):
         self.impact_quat = torch.empty_like(self.start_quat)
         self.raised_quat = torch.empty_like(self.start_quat)
         self.controls, self.samples = self._schedule()
+        self.vlm_signals = None
+        if env.cfg.reward_recipe is not None:
+            from vlm_reward.signals import EpisodeSignals
+
+            self.vlm_signals = EpisodeSignals(self, env.cfg.reward_recipe)
+            self.vlm_signals.add_samples(self)
 
     @property
     def action_dim(self):
@@ -220,10 +223,12 @@ class GraspResidualAction(ActionTerm):
 
     def reset(self, env_ids):
         self._raw_action[env_ids] = 0
+        if self.vlm_signals is not None:
+            self.vlm_signals.snapshots[env_ids] = 0
         for value in self.values.values():
             value[env_ids] = 0
         self.values["mean_force"][env_ids] = torch.nan
-        for value in (self.grasp_valid, self.swing_observed, self.dropped, self.lost_contact_steps, self.hold_steps,
+        for value in (self.grasp_valid, self.dropped, self.lost_contact_steps, self.hold_steps,
                       self.strike_hits, self.strike_first_hit_step, self.strike_impulse, self.recovery_ok,
                       self.impact_started, self.finished, self.returning,
                       self.unloaded, self.return_start, self.palm_frames, self.seat_frames, self.closure_enclosure):
@@ -441,8 +446,9 @@ class GraspResidualAction(ActionTerm):
         self.bilateral = self.left & self.right
 
     def _closure_snapshot(self, k):
-        self._store(self.closure_enclosure, compute_enclosure_score(self._env.sim.data, self.enclosure_geometry,
-            self.palm_frames >= 5, self.task.bank["handle_convex_planes"][self.task.scene_id]))
+        if self._env.cfg.record_shaping_scores:
+            self._store(self.closure_enclosure, compute_enclosure_score(self._env.sim.data, self.enclosure_geometry,
+                self.palm_frames >= 5, self.task.bank["handle_convex_planes"][self.task.scene_id]))
         self._store(self.values["capture"], (self.left.float() + self.right.float()) / 2)
         p, q = self._relative_pose()
         self._store(self.relative_closure_pos, p)
@@ -468,6 +474,9 @@ class GraspResidualAction(ActionTerm):
         # 抬升失败时几何分为零；有双侧接触时仍可获得部分抬升进展分。
         lift = (values["lift_height"] >= self._env.cfg.lift_threshold) & bilateral
         self._store(values["lift_success"], lift)
+        if not self._env.cfg.record_shaping_scores:
+            self._plan_strike()
+            return
         if self._env.cfg.reward_recipe is None:
             self._store(values["drop"], ~lift)
         self._store(values["lift_progress"], (values["lift_height"] / self._env.cfg.lift_threshold).clamp(0, 1)
@@ -492,15 +501,6 @@ class GraspResidualAction(ActionTerm):
 
         # 沿柄轴投影评分。
         center = (data.site_xpos[:, self.wide] + data.site_xpos[:, self.narrow]) / 2
-        if self._env.cfg.reward_recipe is not None:
-            center_o = quat_apply_inverse(data.xquat[:, self.hammer], center - data.xpos[:, self.hammer])
-            u = center_o[:, 0] / self.task.bank["handle_size"][self.task.scene_id, 1]
-            axis_o = quat_apply_inverse(data.xquat[:, self.hammer], axis)
-            self._store(values["prior_region"], torch.exp(-0.5 * ((u - self.prior_u[0]) / self.prior_u[1]).square()) * lift)
-            cos2 = (axis_o * self.prior_axis).sum(-1).square()
-            self._store(values["prior_axis"], cos2 * lift)
-            self._store(values["grasp_u_rl"], u)
-            self._store(values["grasp_axis_cos2"], cos2.clamp(0, 1))
         head = data.xpos[:, self.hammer] + quat_apply(data.xquat[:, self.hammer], self.head_local)
         distance = ((center - head) * handle_axis).sum(-1)
         self._store(values["distance"], (distance / self._env.cfg.distance_ref).clamp(0, 1) * lift)
@@ -516,16 +516,18 @@ class GraspResidualAction(ActionTerm):
         self._store(values["hold_fraction"], self.hold_fraction())
         self._store(self.grasp_valid, (values["lift_success"] > 0) & bilateral & ~self.dropped)
         self._store(values["grasp_before_swing"], self.grasp_valid)
-        self._store(values["wrap"], values["wrap"] + 0.25 * self.grasp_valid * values["seat_before_swing"] / 1.5)
+        if self._env.cfg.record_shaping_scores:
+            self._store(values["wrap"], values["wrap"] + 0.25 * self.grasp_valid * values["seat_before_swing"] / 1.5)
         # 人工奖励使用初始抓取关系；配方模式沿用闭合结束的相对位姿。
         if self._env.cfg.reward_recipe is not None:
-            self._store(self.swing_observed, True)
             reference_pos, reference_quat = self.relative_closure_pos, self.relative_closure_quat
         else:
             reference_pos, reference_quat = self.relative_initial_pos, self.relative_initial_quat
         p, q = self._relative_pose()
         self._store(values["translation_drift"], (p - reference_pos).norm(dim=-1))
         self._store(values["rotation_drift"], quat_error_magnitude(reference_quat, q))
+        if not self._env.cfg.record_shaping_scores:
+            return
         x = torch.sqrt(0.5 * ((values["translation_drift"] / self._env.cfg.stability_position_scale).square()
             + (values["rotation_drift"] / self._env.cfg.stability_rotation_scale).square()))
         b, c = math.sqrt(26.0) / 3.0, math.sqrt(10.0)
@@ -584,8 +586,9 @@ class GraspResidualAction(ActionTerm):
         self._store(values["strike_force_1"], per_strike_mean_force[:, 0])
         self._store(values["strike_force_2"], per_strike_mean_force[:, 1])
         self._store(values["strike_force_3"], per_strike_mean_force[:, 2])
-        force_reward = force_mean_min(per_strike_mean_force, 0.5, self._env.cfg.force_ref_n)
-        self._store(values["force"], torch.where(~self.returning, force_reward, values["force"]))
+        if self._env.cfg.record_shaping_scores:
+            force_reward = force_mean_min(per_strike_mean_force, 0.5, self._env.cfg.force_ref_n)
+            self._store(values["force"], torch.where(~self.returning, force_reward, values["force"]))
 
         # 仅第三次挥击及最终卸载的接触参与原提前卸载逻辑。
         if strike_id == NUM_STRIKES - 1:

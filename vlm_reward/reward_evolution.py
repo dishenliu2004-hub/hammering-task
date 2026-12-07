@@ -10,15 +10,17 @@ import numpy as np
 import yaml
 from PIL import Image
 
-from generation.rewards import mean_strike_force
+from generation.measurements import mean_strike_force
 
 from .api_client import design
-from .reward_schema import AVAILABLE_FORMULAS, AVAILABLE_TERMS, reflection_schema
+from .program import MATH
+from .reward_schema import PROGRAM_VERSION, reflection_schema
 from .rgbd_context import image_input, reward_reference_inputs
+from .signals import SIGNALS
 from .suspended_grasp import render_grasps
 
 ROOT = Path(__file__).resolve().parent
-TASK_METRICS = ("stability", "task_success", "mean_force")
+TASK_METRICS = ("task_success", "mean_force")
 
 
 def frame_image_inputs(directory, index):
@@ -27,19 +29,21 @@ def frame_image_inputs(directory, index):
             yield image_input(image)
 
 
-def feedback_context(metrics, names, index):
+def feedback_context(metrics, index):
     summary = {}
     episodes = {name: metrics[name].tolist() for name in ("scene_id", "candidate_id")}
+    names = [*TASK_METRICS, "hit_count", "lift_height", "drop", "reward",
+             *(key for key in metrics if key.startswith(("vlm_signal_", "vlm_metric_")))]
     for name in names:
         values = metrics[name]
+        finite = values[np.isfinite(values)]
+        mean = float(finite.mean()) if finite.size else None
         if name == "mean_force":
-            values = sum(metrics[f"strike_force_{i}"] for i in (1, 2, 3)) / metrics["hit_count"]
-            summary[name] = dict(mean=float(mean_strike_force(metrics)), median=float(np.nanmedian(values)),
-                                 p90=float(np.nanquantile(values, 0.9)))
-        else:
-            summary[name] = dict(mean=float(values.mean()), median=float(np.median(values)),
-                                 p90=float(np.quantile(values, 0.9)))
-        episodes[name] = values.tolist()
+            mean = float(mean_strike_force(metrics)) if metrics["hit_count"].sum() else None
+        summary[name] = dict(mean=mean, valid=int(finite.size),
+                             median=float(np.median(finite)) if finite.size else None,
+                             p90=float(np.quantile(finite, 0.9)) if finite.size else None)
+        episodes[name] = [float(v) if np.isfinite(v) else None for v in values]
     fields = ("episode", "scene_id", "candidate_id", "stage", "file", *names)
     return dict(metrics_summary=summary, episode_metrics=episodes,
                 frame_index=[{key: value for key, value in frame.items() if key in fields}
@@ -62,20 +66,22 @@ def reflect(config, mapping, recipe, feedback_dir, recipe_id, *, data_file, vers
     index = json.loads((frames / "index.json").read_text())
     bionic_frames = feedback_dir / "bionic_frames"
     with np.load(feedback_dir / "metrics.npz") as metrics, np.load(data_file) as bank:
-        task = feedback_context(metrics, TASK_METRICS, index)
+        task = feedback_context(metrics, index)
         bionic_index = render_grasps(bank, metrics, bionic_frames)
-    task_metrics = {name: task["metrics_summary"][name]["mean"] for name in ("task_success", "mean_force")}
+    task_metrics = {name: task["metrics_summary"][name]["mean"] for name in TASK_METRICS}
     bionic = dict(mapping_latent=mapping, mapping_prior=recipe["mapping_prior"], frame_index=bionic_index)
     generation = recipe["generation"]
     reference_counts, images = reward_reference_inputs(generation["hand_image"])
     images.extend(frame_image_inputs(bionic_frames, bionic_index))
     images.extend(frame_image_inputs(frames, index))
+    current_program = {k: recipe[k] for k in ("operators", "metrics", "reward", "rationale") if k in recipe}
     context = dict(task_id=recipe["task_id"], description=generation["description"],
-                   available_terms=AVAILABLE_TERMS, available_formulas=AVAILABLE_FORMULAS,
-                   current_recipe=recipe, bionic=bionic, task=task, reference_image_counts=reference_counts,
+                   signals=SIGNALS, math_functions=sorted(MATH),
+                   current_recipe=current_program, bionic=bionic, task=task, reference_image_counts=reference_counts,
                    evaluation=dict(task_metrics=task_metrics, history=history.copy()))
     prompt = (ROOT / "prompts/gripper_characteristics.md").read_text(encoding="utf-8")
     prompt += "\n\n" + (ROOT / config["reflection_prompt"]).read_text()
+    prompt += "\n\n" + (ROOT / "prompts/reward_program.md").read_text(encoding="utf-8")
     result, response_id = design(config, prompt, context,
                                  images, schema=reflection_schema(), name="reward_reflection")
     current = dict(version=version, task_metrics=task_metrics, **result.pop("evaluation"),
@@ -84,7 +90,8 @@ def reflect(config, mapping, recipe, feedback_dir, recipe_id, *, data_file, vers
     evaluation = dict(current, history=history.copy())
     (feedback_dir / "evaluation.json").write_text(
         json.dumps(evaluation, ensure_ascii=False, indent=2) + "\n")
-    next_recipe = dict(recipe, **result, recipe_id=recipe_id, version="2.0",
+    metadata = {k: recipe[k] for k in ("task_id", "mapping_ref", "profile_id")}
+    next_recipe = dict(metadata, **result, recipe_id=recipe_id, version=PROGRAM_VERSION,
                        generation=dict(generation, model=config["model"], response_id=response_id,
                                        parent_recipe_id=recipe["recipe_id"], feedback_dir=str(feedback_dir),
                                        rationale=result["rationale"]))

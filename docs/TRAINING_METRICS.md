@@ -1,6 +1,6 @@
 # 锤击强化学习训练日志指标说明
 
-本文说明 `python -m hammer_rl.train` 的 PPO 训练指标、网络配置和统计口径。第 4 节给出默认的十三项人工奖励与 V2.0 奖励配方，第 6 节说明 VLM 闭环评估的逐回合反馈。网络与算法参数以对应目录的 `run_config.json` 为准。本文按项目代码及本机 mjlab 1.6.0、rsl-rl-lib 5.4.2 核对，数值边界基于有限值计算。
+本文说明 `python -m hammer_rl.train` 的 PPO 训练指标、网络配置和统计口径。第 4 节给出默认的十三项人工奖励及 V3.0 自定义程序，第 6 节说明 VLM 闭环评估的逐回合反馈。网络与算法参数以对应目录的 `run_config.json` 为准。本文按项目代码及本机 mjlab 1.6.0、rsl-rl-lib 5.4.2 核对，数值边界基于有限值计算。
 
 ## 1. 阅读日志前的统计约定
 
@@ -24,7 +24,7 @@ actor 和 critic 均采用 `MLPModel`，输入 87 维 `privileged`，启用观�
 - **一个环境步就是一次抓取与敲击尝试**。策略输出一次 6 维抓姿残差，正常轨迹依次执行接近、闭合、抬升、搬运、挥击 1、恢复 1、挥击 2、恢复 2、挥击 3、最终卸载和撤离。一个回合包含一个环境步，`Mean episode length = 1.00`。
 - 当前场景的物理步长为 `0.002 s`，每次挥击为 100 个子步（`0.20 s`），两次恢复各 `0.50 s`，最终卸载时窗 `0.50 s`，预留撤离时间按代码取整为 `0.44 s`。完整轨迹共 `3570` 个物理子步，最长仿真时长 `T = 7.14 s`。训练在锁存掉锤的子步结算并重置该世界，每个世界的实际子步数可不同。这是**仿真时间**，与终端的采集耗时不同。
 - `Episode_Metrics/*`：除 `collect`、`mean_force` 外，先取各回合最终缓存的指标，再对本次结束的环境求平均；因此二值指标打印为成功比例，力峰值打印为各回合峰值的平均，而不是全部回合中的最大峰值。未满足门控条件的零值也参与平均。`mean_force` 使用整轮所有回合的三次窗口力总和除以整轮 `hit_count` 总和；不对场景或采集批次的平均力再次平均。零次成功为 NaN。
-- `Episode_Reward/*` 按已结束的尝试计算 `权重 × 同名 Episode_Metrics`。默认奖励记录十三项加权贡献，配方模式记录 `Episode_Reward/recipe`。两种模式均直接记录回合奖励，冲量积分中的 `physics_dt` 只用于计算物理量。详见第 4 节。
+- `Episode_Reward/*` 按已结束的尝试计算 `权重 × 同名 Episode_Metrics`。默认奖励记录十三项加权贡献，V3.0 记录 `Episode_Reward/vlm`。两种模式均直接记录回合奖励，冲量积分中的 `physics_dt` 只用于计算物理量。详见第 4 节。
 - `Mean reward`、`Mean episode length`：本机 RSL-RL 的 `rewbuffer` 和 `lenbuffer` 使用最近最多 **128 个已结束回合**的滑动窗口。`Episode_*` 则来自本轮采集的回合统计。每轮采集 `num_envs × ROLLOUT_STEPS` 次尝试。
 - 下文的 `[a, b]` 包含端点，`[a, b)` 不包含右端点，`∞` 表示没有代码硬上限。表中给出的是单回合取值的边界；相应均值仍落在这些边界内。
 
@@ -40,7 +40,7 @@ actor 和 critic 均采用 `MLPModel`，输入 87 维 `privileged`，启用观�
 | `Mean surrogate loss` | PPO 裁剪策略目标的负值，用于优化 actor；对本轮各 mini-batch 求平均。 | 可正、可负、可为零，无固定上下界。负值是正常情况，不是失败奖励；不能只凭它的正负判断训练成功。 |
 | `Mean entropy loss` | 虽然名称带 `loss`，实际打印的是动作分布的平均**微分熵 H**，单位 nat；不是取负后的熵正则项。 | 一般高斯微分熵可为任意实数。当前 6 维高斯、各维标准差默认限制为 `[10⁻⁶, 10⁶]`，所以代码边界约为 `[-74.3794, 91.4067]` nat。可为负；越大表示原始动作分布越分散，没有“越大越好”的固定标准。 |
 | `Mean reward` | 最近最多 128 个已结束回合的实际总奖励均值，当前每回合只有一次奖励。 | 量级取决于本阶段的奖励配置。第 5 节给出默认人工奖励的范围。 |
-| `Train/total_reward` | 本轮采集的实际总奖励均值。 | 默认等于同批次十三项加权奖励之和。配方模式等于 `Episode_Reward/recipe`。 |
+| `Train/total_reward` | 本轮采集的实际总奖励均值。 | 默认等于同批次十三项加权奖励之和。配方模式等于同版的 `Episode_Reward/vlm`。 |
 | `Mean episode length` | 最近最多 128 个已结束回合的平均环境步数。 | 当前有效回合恒为 `1`。一次尝试最多执行 3570 个物理子步。 |
 | `Mean action std` | 策略高斯动作分布在各动作维度上的标准差均值，描述探索幅度。 | 当前默认 `[10⁻⁶, 10⁶]`，初值为 `0.3`，对应 `tanh` 前的无量纲动作。 |
 
@@ -111,22 +111,11 @@ L_total = L_surrogate + c_value * L_value - c_entropy * H
 | `peak_force` | 三次有效命中评分时窗内的最大瞬时压缩法向力，单位 N；后来掉落不追溯清零。 | `[0,∞)` | 仅在当帧有效命中时更新；不能直接换算 force 奖励 |
 | `valid_strike` | 三次中是否至少一次有效命中，锁存后不清零。 | `{0,1}` | 不是三次完整成功标志 |
 | `hit_count` | 三次中已有效命中的次数。 | `{0,1,2,3}` | `hit_count = 3 × hit_progress` |
-| `impact_impulse` | 三次独立窗口的法向冲量之和 `J_1 + J_2 + J_3`，单位 N·s。 | `[0,∞)` | 默认奖励使用综合 `force`，V2.0 配方也可选此指标 |
+| `impact_impulse` | 三次独立窗口的法向冲量之和 `J_1 + J_2 + J_3`，单位 N·s。 | `[0,∞)` | 默认奖励使用综合 `force`，V3.0 程序可读取各击的 `impulse_1`、`impulse_2`、`impulse_3` |
 | `mean_force` | `(F_1 + F_2 + F_3) / hit_count`，单位 N。 | `[0,∞)` 或 NaN | 单回合按成功次数平均，零次成功为 NaN；跨回合先汇总力度与成功次数再相除 |
 | `strike_force_1` / `strike_force_2` / `strike_force_3` | 各次首次有效命中后的冲量除以固定窗口时长：`F_i = J_i / (N_window × physics_dt)`，单位 N。 | 各为 `[0,∞)` | 默认分母均为 40 ms；未命中为零，提前撤离也不缩短分母 |
 | `seat_closure` / `seat_lift` / `seat_before_swing` | 闭合/抬升/挥击前时刻末尾五个连续 250 Hz 采样帧是否有效顶靠；各自无抬升门控，加入 wrap 时分别由 L/L/G 门控。 | 各为 `{0,1}` | 作为 wrap 的组成项，不单独加权 |
 | `collect` | 子步收集函数返回当前 `(F_1 + F_2 + F_3) / 3`，框架先对整次尝试的物理子步求平均，再对回合平均，单位 N。 | `[0,∞)` | 保留原有时间诊断口径，包含挥击前的零值；独立于 mean_force，不等于成功敲击平均力、peak_force 或实际接触期间的平均力 |
-
-加载奖励配方时，A 时刻还会记录以下抓取特征。它们同时写入训练 metrics 与评估 NPZ。
-
-| 指标 | 含义 | 单回合范围 |
-| --- | --- | --- |
-| `grasp_u_rl` | 实际两指尖 Site 中点在锤子局部坐标系中的 X 坐标除以锤柄半长，在 A 时刻记录。 | 有符号实数，代码未裁剪 |
-| `grasp_axis_cos2` | A 时刻实际两指尖对向轴与配方 `closing_axis_O` 点积的平方，裁剪到 `[0,1]`。 | `[0,1]` |
-| `prior_region` | 以配方 `u_mean_RL` 为中心、`u_sigma_RL` 为宽度计算 `grasp_u_rl` 的 Gaussian 匹配分，乘 L。 | `[0,1]` |
-| `prior_axis` | 实际对向轴与配方 `closing_axis_O` 的点积平方，乘 L。 | 适配轴为单位向量时为 `[0,1]` |
-
-同一回合中，`grasp_u_rl` 与 `grasp_axis_cos2` 的原始特征在 A 时刻直接记录，`prior_region` 与 `prior_axis` 则带有抬升门控。解读抓取分布时可用 `lift_success` 筛选成功抬升的尝试。
 
 ### 接触、掉落、顶靠与评分时窗
 
@@ -231,22 +220,9 @@ force = 0.5 × (f_1 + f_2 + f_3) / 3 + 0.5 × min(f_1, f_2, f_3)
 
 **恢复与完整成功**：在两次恢复结束的固定子步，分别比较实际基座位姿与第一次挥击准备位姿 `strike_pos / raised_quat`；H 成立且平移误差严格小于 3 cm、转角严格小于 10° 才锁存 ready_i。该项不检查锤子相对夹爪的漂移，也不检查此前是否命中。`task_success` 仅在第三次挥击后的最终卸载阶段更新，最终值为 `I[hit_1 & hit_2 & hit_3] × I_H`；不要求 recovery_hold 为 1，也没有额外力、冲量阈值。有效命中、恢复成功和最终完整成功是不同指标。
 
-### 4.2 V2.0 奖励配方
+### 4.2 V3.0 自定义奖励程序
 
-VLM 生成的 `reward_vN.json` 的 `version` 为 `"2.0"`。下标 `N` 表示训练阶段。每个 `terms` 项包含 `id`、`weight`、`formula`、`params` 和 `gate`，例如 `{"id": "task_success", "weight": 100.0, "formula": "identity", "params": [], "gate": "none"}`。`mapping_prior` 提供机器人适配后的 `u_mean_RL`、`u_sigma_RL` 和工具系单位向量 `closing_axis_O`。
-
-单回合总奖励为所有项的 `weight × 公式结果 × 门控值` 之和。门控 `none` 取 1，`lift_success` 取 L，`grasp_before_swing` 取 G。公式及参数顺序由执行器规定。
-
-| `formula` | `params` | 计算 |
-| --- | --- | --- |
-| `identity` | `[]` | 读取 `id` 对应的原始指标。 |
-| `power` | `[exponent]` | 将指标裁剪到 `[0,1]` 后取幂。用于 `wrap` 时，负值裁为 0，超过 1 的值裁为 1。 |
-| `prior_gaussian` | `[sigma_scale]` | `exp(-0.5 × ((grasp_u_rl - u_mean_RL) / (u_sigma_RL × sigma_scale))²)`。 |
-| `prior_axis_power` | `[exponent]` | `grasp_axis_cos2` 取幂。 |
-| `force_mean_min` | `[alpha, force_ref_n]` | 先对三次平均力计算 `s_i = log1p(F_i / force_ref_n)`，再取 `alpha × mean(s_i) + (1 - alpha) × min(s_i)`。参考力单位为 N。 |
-| `hold_drift` | `[position_scale, rotation_scale]` | 挥击前快照已记录时，计算 `hold_fraction × exp(-translation_drift / position_scale - rotation_drift / rotation_scale)`，否则取 0。两个尺度的单位分别为 m 和 rad。 |
-
-VLM 提示词要求两种先验公式以 L 门控，敲击力奖励以 G 门控，以 `task_success` 为主要终局目标，`drop` 采用负权重。可用指标与公式以结构化输出契约为准。 [配方 Schema](../vlm_reward/reward_schema.py) · [奖励执行器](../generation/rewards.py)
+新配方由 `operators`、`metrics` 和标量表达式 `reward` 组成。程序根据本回合的物理量与按需采样的阶段快照计算奖励，直接用于 PPO。评估 NPZ 的 `vlm_signal_*` 列记录本轮程序实际引用的输入，`vlm_metric_*` 列记录自定义指标。[程序接口](../vlm_reward/prompts/reward_program.md) · [物理信号](../vlm_reward/signals.py)
 
 ### 4.3 加权奖励的日志统计
 
@@ -257,7 +233,7 @@ Episode_Reward/name = weight_name × Episode_Metrics/name
                     = mean(weight_name × s_name)
 ```
 
-默认人工奖励为每个奖励键使用同名 metric。例如 `mean(force)=0.2` 时 `Episode_Reward/force=4`，`mean(drop)=0.25` 时 `Episode_Reward/drop=−7.5`，`mean(hit_count)=2` 时 `Episode_Reward/hit_progress=20`。配方模式将单回合计算结果记录为 `Episode_Metrics/recipe`，以权重 1 写入 `Episode_Reward/recipe`。物理原始指标仍按第 3 节各自记录。带非线性或门控的配方应先逐回合计算，再对结果求均值。
+默认人工奖励为每个奖励键使用同名 metric。例如 `mean(force)=0.2` 时 `Episode_Reward/force=4`，`mean(drop)=0.25` 时 `Episode_Reward/drop=−7.5`，`mean(hit_count)=2` 时 `Episode_Reward/hit_progress=20`。V3.0 使用 `Episode_Metrics/vlm` 和 `Episode_Reward/vlm`。带非线性或门控的配方应先逐回合计算，再对结果求均值。
 
 训练入口按实际回合奖励汇总日志。评估入口将实际 `reward` 与原始指标分别写入 NPZ。奖励配方变化会改变总奖励的尺度与含义，闭环的物理反馈以逐回合原始指标为准。
 
@@ -314,15 +290,15 @@ R = 2 capture + 3 lift_progress + 10 lift_success + 5 grasp_before_swing
 | `feedback_vN/bionic_frames/` | 等距选取的 10 次悬空抓取各有三张闭合末帧照片，`index.json` 记录对应的评估行、候选和视角。 |
 | `feedback_vN/evaluation.json` | 当前轮次、两方向文字评价 `bionic` / `task`、原始任务参数 `task_metrics`、模型与响应 ID，以及逐轮历史 `history`。 |
 
-每轮只用一次反思 VLM 请求依次完成仿生评价、任务评价和奖励修正。仿生评价沿用原始人手照片与悬空抓取三视图的对照方法；任务评价只使用 `evaluation.task_metrics` 中的完整任务完成率 `task_success` 和成功敲击平均力度 `mean_force`，与 `evaluation.history` 中各轮的同名参数比较，说明优点、不足和变化。首轮作为比较基线，不输出数值评分、综合分、Pareto 或推荐轮次。奖励修正阶段仍读取整个反馈集的 `stability`、`task_success`、`mean_force` 统计、逐回合值和动态任务关键帧。[反思提示词](../vlm_reward/prompts/reward_reflection.md)
+每轮只用一次反思 VLM 请求依次完成仿生评价、任务评价和奖励修正。仿生评价沿用原始人手照片与悬空抓取三视图的对照方法；任务评价只使用 `evaluation.task_metrics` 中的完整任务完成率 `task_success` 和成功敲击平均力度 `mean_force`，与 `evaluation.history` 中各轮的同名参数比较，说明优点、不足和变化。首轮作为比较基线，不输出数值评分、综合分、Pareto 或推荐轮次。奖励修正阶段读取实际回报、物理结果、程序引用的输入和自定义指标的分布及逐回合值，并结合动态任务关键帧。[反思提示词](../vlm_reward/prompts/reward_reflection.md)
 
-`task_metrics.task_success` 为完整反馈集的 `task_success` 均值，`task_metrics.mean_force` 沿用三次窗口力总和除以有效命中总次数的口径，单位 N，零次有效命中时保留 NaN。外循环不再计算原有的 10 N 封顶归一化和三目标指数评分；训练奖励中的已有公式保持不变。末轮也保存统一评价，但不保存返回的新配方或继续训练。
+`task_metrics.task_success` 为完整反馈集的 `task_success` 均值，`task_metrics.mean_force` 沿用三次窗口力总和除以有效命中总次数的口径，单位 N，零次有效命中时反思 JSON 记录为 `null`。末轮也保存统一评价，但不保存返回的新配方或继续训练。
 
 ## 7. 实现依据
 
 - 默认奖励、指标与课程注册。 [环境配置](../hammer_rl/env_cfg.py)
 - 候选局部残差合成、固定轨迹、阶段门控、接触包络与敲击力。 [动作与子步指标](../generation/actions.py) · [包络和顶靠判据](../generation/enclosure.py)
-- 配方执行、终止条件与课程状态。 [奖励执行器](../generation/rewards.py) · [终止条件](../generation/terminations.py) · [课程逻辑](../generation/curriculum.py)
+- 配方执行、终止条件与课程状态。 [奖励执行器](../vlm_reward/program.py) · [终止条件](../generation/terminations.py) · [课程逻辑](../generation/curriculum.py)
 - 87 维特权观测与物理随机化。 [观测读取](../generation/observations.py) · [重置与观测构造](../generation/resets.py)
 - 策略网络与 PPO 配置，按终局样本汇总训练日志和续训。 [网络与算法配置](../hammer_rl/rl_cfg.py) · [训练入口](../hammer_rl/train.py)
 - 策略权重加载、确定性残差、逐场景评估和闭环产物组织。 [候选推理](../hammer_rl/inference.py) · [评估入口](../hammer_rl/evaluate.py) · [项目框架说明](human_guided_dynamic_grasp_framework.md)

@@ -43,7 +43,7 @@ fi
 
 ## 3. 生成奖励并启动训练
 
-将 `hand_image` 改为人手抓锤照片文件或仅包含照片的目录路径。目录中的照片按文件名排序读取，初始奖励生成和每轮反思均读取全部照片。`mapping` 将 ContactPose 抓持先验映射到 OmniPicker 并导出结构化 latent。VLM 读取 latent 和人手照片，为整个训练缓存生成一份奖励配方，并选择关键点对照图要展示的候选位姿。 [奖励提示词](../vlm_reward/prompts/reward_design.md)
+将 `hand_image` 改为人手抓锤照片文件或仅包含照片的目录路径。目录中的照片按文件名排序读取，初始奖励生成和每轮反思均读取全部照片。`mapping` 直接读取 ContactPose 的 `full28_use/hammer` 右手关节和接触热力图，复用官方函数建立骨段对应，并在内存生成三视角编号热力图。同一次 VLM 请求依次判断主要承力关节、确定人手与夹爪对应、生成单一参考抓姿并设计奖励。数据源和手侧见 `mapping/configs/mapping.yaml`；最终映射和新奖励程序均保存为 V3.0。 [奖励提示词](../vlm_reward/prompts/reward_design.md)
 
 ```bash
 bank="/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/reset_bank_v1_256.npz"
@@ -63,29 +63,29 @@ env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
 ```bash
 python -m visualization.keypoint_preview \
   --mapping weight/hammer_rl/runs/vlm_20261123_195647/mapping.json \
-  --candidate 0 --show
+  --show
 ```
 
-命令保存 `mapping.json`、`grasp_preview.png` 和 `reward_v1.json` 后自动启动训练。
+命令保存 `mapping.json`、`grasp_preview.png` 和 `reward_v1.json` 后直接启动 PPO。每份奖励程序用 `operators` 定义算子、用 `metrics` 定义诊断指标、用 `reward` 给出完整的逐回合回报。新一轮可以增删这些定义。[程序接口](../vlm_reward/prompts/reward_program.md)
 
-在另一个已激活 `hammer` 环境的终端，从项目根目录运行下列命令打开交互窗口。把 `run_dir` 设为要查看的运行目录，`--candidate` 可取 `0` 或 `1`，VLM 选中的下标见 `reward_v1.json` 的 `generation.preview_candidate`。左键拖动任一视图，两侧会同步旋转。
+在另一个已激活 `hammer` 环境的终端，从项目根目录运行下列命令打开交互窗口。把 `run_dir` 设为本次生成 V3.0 映射的运行目录。窗口显示唯一的 VLM 参考抓姿，H/G 编号和同色标记表示人手关节组与夹爪关键点对应，红圈标出模型判断的承力关节。左键拖动任一视图，两侧会同步旋转。
 
 ```bash
 run_dir=weight/hammer_rl/runs/vlm_20261123_195647
 python -m visualization.keypoint_preview --mapping "$run_dir/mapping.json" \
-  --candidate 0 --show
+  --show
 ```
 
 要导出静态图，可使用 `--output`。
 
 ```bash
 python -m visualization.keypoint_preview --mapping "$run_dir/mapping.json" \
-  --candidate 0 --output "$run_dir/grasp_preview_0.png"
+  --output "$run_dir/grasp_preview.png"
 ```
 
 预览使用缓存中锤柄尺寸的均值。指定缓存包含 205 个训练场景和 51 个反馈评估场景。每次 reset 由 SGS 抽取训练场景，actor 从该场景的 AnyGrasp 最高分抓姿探索一次 6 维局部残差，随后执行固定锤击轨迹。每轮内循环使用同一份奖励配方，轮间由 VLM 根据评估反馈修正配方并续训。
 
-每轮评估（含末轮）按反馈集顺序等距取 10 个场景，用本轮最佳策略已输出的候选局部残差，在固定悬空的锤子上重新执行抓取。正侧、俯视和对侧斜视相机在同一闭合末帧拍照。照片和索引位于 `$run_dir/feedback_vN/bionic_frames/`。同一次反思 VLM 请求先对照人手照片与整组 30 张夹爪照片，评价抓持位置、两指对向与包覆关系；再只比较当前及历史的任务完成率与成功敲击平均力度，说明任务学习的优点和不足，不输出数值评分、综合分、Pareto 或推荐轮次。随后结合当前配方、映射、稳定性等现有诊断指标和动态阶段图像修正奖励。两方向文字评价、两个原始任务参数与历史保存在同轮 `evaluation.json`。末轮仍评价，但不保存返回的新配方或继续训练。[悬空场景](../assets/suspended_grasp.xml) · [统一评价与反思提示词](../vlm_reward/prompts/reward_reflection.md)
+每轮评估（含末轮）按反馈集顺序等距取 10 个场景，用本轮最佳策略已输出的候选局部残差，在固定悬空的锤子上重新执行抓取。正侧、俯视和对侧斜视相机在同一闭合末帧拍照。照片和索引位于 `$run_dir/feedback_vN/bionic_frames/`。同一次反思 VLM 请求先对照人手照片与整组 30 张夹爪照片，评价抓持位置、两指对向与包覆关系；再只比较当前及历史的任务完成率与成功敲击平均力度，说明任务学习的优点和不足，不输出数值评分、综合分、Pareto 或推荐轮次。随后结合当前配方、映射、本轮使用的物理信号、自定义指标和动态阶段图像修正奖励。两方向文字评价、两个原始任务参数与历史保存在同轮 `evaluation.json`。末轮仍评价，但不保存返回的新配方或继续训练。[悬空场景](../assets/suspended_grasp.xml) · [统一评价与反思提示词](../vlm_reward/prompts/reward_reflection.md)
 
 每轮统一评价与反思结束后（含末轮），采集器加载本轮 PPO 更新中平均 `Train/total_reward` 最高的权重 `$run_dir/ppo_vN/model_best.pt`，重放训练集全部候选。各次训练共用项目根目录下的 `data/prior_dataset/test_002/`。采集结果追加到 `episodes.jsonl`，每批来源权重可在 `manifest.json` 中查看。提取器使用自己的模型配置增量提取先验，写入 `prior_knowledge.jsonl`。若还有下一轮，提取完成后才保存统一反思返回的新配方并续训。[先验提取配置](../vlm_prior_dataset/configs/prior.yaml)
 

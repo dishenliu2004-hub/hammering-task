@@ -1,1 +1,8 @@
 gripper_xml: assets/grippers/omnipicker/ominipicker.xml
+tool_frames: mapping/configs/tool_frames.yaml
+contactpose:
+  root: data/human_grasp/source/contactpose
+  object_name: hammer
+  participant_id: 28
+  intent: use
+  hand_side: right

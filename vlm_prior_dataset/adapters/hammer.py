@@ -217,7 +217,7 @@ def collect(args):
     episodes_count = args.episodes or len(pairs)
     cfg = make_env_cfg(saved["hammer_head_extra_mass"], data_file=str(args.data_file),
                        num_envs=min(args.num_envs, episodes_count), split=args.split, seed=args.seed,
-                       training=False, reward_recipe=saved.get("reward_recipe"))
+                       training=False, reward_recipe=saved.get("reward_recipe"), record_shaping_scores=True)
     cfg.randomize_physics = False
     cfg.events.pop("physics", None)
     cfg.recorders["terminal"] = RecorderTermCfg(func=_TerminalMetrics)

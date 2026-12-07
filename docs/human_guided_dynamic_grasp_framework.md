@@ -29,25 +29,26 @@ flowchart TD
 
 ### 3.1 人手功能先验与机器人适配
 
-初始生成读取用户提供的人手抓锤照片、动态任务描述和 `mapping.json`。映射由已有的 ContactPose 锤击记录和 OmniPicker 模型生成。
+初始生成直接读取本地 ContactPose 的 `full28_use/hammer` 右手关节与接触网格，以及用户提供的人手抓锤照片、动态任务描述和 OmniPicker 模型。官方最近骨段函数建立热力图与关节的空间关联，三视角编号热力图和各骨段的接触强度、位置、距离统计在内存中送入同一次 VLM 请求。VLM 依次判断主要承力关节、确定人手到夹爪的功能对应、生成单一参考抓姿，再设计奖励。最终结果写入 V3.0 的 `mapping.json`；接触热力值不换算为力值。
 
 | `mapping.json` 字段 | 内容 |
 | --- | --- |
-| `hand_grasp` | 工具坐标系中的人手关键点、骨架连接、接近和对向关系。 |
-| `contact_prior` | 原始沿柄接触中心、宽度与区间，以及接触热点和角度覆盖。 |
-| `gripper` | 欠驱动二指结构、接触部位、接触 Site、被动弹簧及耦合约束。 |
-| `mapped_grasp` | 机器人沿柄抓取区域、闭合方向和两种开爪参考位姿及关键点对应。 |
+| `hand_grasp` | 工具坐标系中的 21 个人手关节、名称、手侧及骨架连接。 |
+| `contact_evidence` | 热力图与人手骨段的对应统计及关联方法。 |
+| `load_bearing_joints` | VLM 判断的主要承力关节、功能和接触依据。 |
+| `gripper` | 欠驱动二指结构、具名关节与关键点、接触部位、被动弹簧及耦合约束。 |
+| `mapped_grasp` | VLM 输出的单一基座位姿、关节组对应、抓持区域宽度及其派生奖励参数。 |
 | `task_context` | 原始记录中的工具工作端和主要载荷类型。 |
 
-映射以锤柄中点为工具坐标系原点，将原始沿柄坐标 `u` 转换为 `u_RL = 2u - 1`，同时将标准差乘 2。V1 用 `mapped_grasp` 初始化配方中的 `mapping_prior`。后续反思可调整机器人适配的区域中心 `u_mean_RL`、宽度 `u_sigma_RL` 和闭合轴 `closing_axis_O`，原始人手 `contact_prior` 始终作为示范依据。 [映射导出](../mapping/export_mapping.py) · [坐标与姿态映射](../mapping/mapping_encoder.py) · [夹爪结构读取](../mapping/omnipicker_adapter.py)
+映射以锤柄中点为工具坐标系原点，保留源物体坐标配准。数据源、记录和手侧由 `mapping/configs/mapping.yaml` 指定；源人手与热力图保留原始尺寸，VLM 按训练缓存的平均锤柄尺寸生成夹爪参考位姿。由返回的基座位姿变换 home 接触 Site 中点，得到 `u_mean_RL = x / 目标柄半长`，由同一旋转变换夹爪自身的闭合方向，连同模型输出的 `u_sigma_RL` 初始化现有 `mapping_prior`。后续反思可调整这三个机器人奖励参数，原始接触证据、承力分析和关节对应保持固定。 [映射输入](../mapping/export_mapping.py) · [证据与奖励参数](../mapping/mapping_encoder.py) · [夹爪结构读取](../mapping/omnipicker_adapter.py)
 
 ### 3.2 VLM 配方生成与反馈修正
 
-初始 VLM 请求返回奖励项、设计理由及开爪预览下标。`reward_designer` 保存 `reward_v1.json` 和 `grasp_preview.png`。预览中的两个参考位姿用于查看人手与夹爪关键点的对应关系，训练的初始抓姿来自场景缓存中的 AnyGrasp 候选。 [初始生成入口](../vlm_reward/reward_designer.py) · [初始提示词](../vlm_reward/prompts/reward_design.md)
+初始 VLM 请求返回 `bionic_mapping`、奖励程序和设计理由。`reward_designer` 保存最终 `mapping.json`、`reward_v1.json` 和 `grasp_preview.png`，不保存热力图或请求中间文件。预览展示模型返回的唯一参考位姿及关节组对应，并圈出承力关节。该抓姿用于引导奖励，训练的初始抓姿仍来自场景缓存中的 AnyGrasp 候选。 [初始生成入口](../vlm_reward/reward_designer.py) · [初始提示词](../vlm_reward/prompts/reward_design.md)
 
-所有阶段使用 V2.0 JSON 配方。每个奖励项由 `id`、`weight`、`formula`、`params` 和 `gate` 描述。VLM 在已有的物理指标和六种公式内选择奖励项，可调整权重、公式、参数及机器人适配先验。执行器把每项的公式结果乘以权重和门控值，再求和。`task_success` 是主要终局目标，`drop` 用负权重，先验公式以有效抬升门控，敲击力奖励以挥击前有效持有门控。 [配方 Schema](../vlm_reward/reward_schema.py) · [公式与统计口径](TRAINING_METRICS.md)
+奖励配方使用 V3.0 JSON。VLM 可用物理测量定义新算子（`operators`）与中间指标（`metrics`），并通过 `reward` 自由组合逐回合回报。PPO 直接使用该程序。后续反思可以增删或替换整套定义。 [配方 Schema](../vlm_reward/reward_schema.py) · [程序接口](../vlm_reward/prompts/reward_program.md)
 
-每轮由同一次 VLM 请求依次进行仿生评价、任务评价和奖励反思。仿生评价对照原始人手照片与悬空抓取的三视角闭合末帧，说明抓持位置、两指对向及包覆关系的优点和不足；任务评价只比较当前和历史的完整任务完成率、成功敲击平均力度，不计算分数、综合分或轮次排名。奖励修正再结合这些评价、人手照片和映射、当前配方，以及稳定性等现有诊断指标和代表性阶段帧。两方向文字评价、原始任务参数与历史写入当轮 `evaluation.json`，下一阶段配方继续使用 V2.0 JSON，生成记录包含模型、响应 ID、父配方 ID、反馈目录和生成理由。末轮仍评价，但不保存返回的新配方或继续训练。[反思提示词](../vlm_reward/prompts/reward_reflection.md) · [闭环调度器](../vlm_reward/reward_evolution.py)
+每轮由同一次 VLM 请求依次进行仿生评价、任务评价和奖励反思。仿生评价对照原始人手照片与悬空抓取的三视角闭合末帧，说明抓持位置、两指对向及包覆关系的优点和不足；任务评价只比较当前和历史的完整任务完成率、成功敲击平均力度，不计算分数、综合分或轮次排名。奖励修正再结合这些评价、人手照片和映射、当前配方，以及本轮程序的输入测量、自定义指标和代表性阶段帧。两方向文字评价、原始任务参数与历史写入当轮 `evaluation.json`，下一阶段程序使用 V3.0 JSON，生成记录包含模型、响应 ID、父配方 ID、反馈目录和生成理由。末轮仍评价，但不保存返回的新配方或继续训练。[反思提示词](../vlm_reward/prompts/reward_reflection.md) · [闭环调度器](../vlm_reward/reward_evolution.py)
 
 ### 3.3 AnyGrasp 引导的 RL 策略
 

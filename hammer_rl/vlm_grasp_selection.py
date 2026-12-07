@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import yaml
@@ -21,8 +22,9 @@ from vlm_reward.rgbd_context import rgbd_inputs
 ROOT = Path(__file__).resolve().parents[1]
 
 PROMPT = """你是本项目 OmniPicker 夹爪的锤子抓姿调整器。
-根据唯一一张初始深度伪彩图、depth_camera 相机标定和 anygrasp_candidates 中的全部候选，
-选择一个来源 candidate_id，并调整其位置、旋转、宽度或深度，得到适合抓住锤柄、
+先读取唯一一张初始深度伪彩图、depth_camera 相机标定和 anygrasp_candidates 中的最高分抓姿，
+再读取指定训练权重对该抓姿施加局部残差后得到的 policy_mount_pose_world。
+综合这两个位姿和 retrieved_priors 中的先验知识，调整位置、旋转、宽度或深度，得到适合抓住锤柄、
 稳定抬升并完成固定三次敲击轨迹的完整抓姿。场景判断依据相机视野内的深度信息。
 anygrasp_candidates 的 fields 是共用表头，rows 每行按 fields 顺序提供一个候选的全部字段值。
 candidate_id 使用该列中的全局编号，不是 rows 行号；输入浮点数采用六位有效数字。
@@ -35,11 +37,14 @@ p_world=R_camera*p_camera+camera_pos；R_camera 来自 wxyz 顺序的 camera_qua
 translations 是 AnyGrasp 原始平移参考点，rotations 是右手正交旋转矩阵，
 列 0 是接近方向，列 1 是开口方向，列 2 是两者的叉积。
 候选 mount_pose_world 是世界坐标下的夹爪基座目标位姿，局部 +Z 为接近轴；
+policy_mount_pose_world 采用同一世界坐标、米和 xyzw 四元数，表示权重修正后的夹爪基座位姿，
+开度沿用最高分候选；它不是 AnyGrasp 原始平移参考点，也不是局部残差。
+最终输出将直接执行，不再由训练权重追加修正。
 mount_pose_tool、planned_grasp_center_tool_m、approach_axis_tool、closing_axis_tool
 仍是工具局部坐标下的辅助信息，位姿四元数采用 xyzw，不得将局部坐标直接当作世界坐标输出。
 planned_grasp_center_tool_m 是计划中心而非实测接触点；grasp_region_s 从功能端到自由端。
 候选的局部残差字段描述原候选，不限制本次调整。
-候选 mount 位姿和计划中心已包含 depths 及额外 0.03 米深入量；
+两个输入 mount 位姿和候选计划中心已包含 depths 及额外 0.03 米深入量；
 返回的 depths 仅为调整后的 AnyGrasp 原始深度，不预加这 0.03 米。
 执行端会统一完成开度标定、TCP 到基座转换，并且只叠加一次额外深入量。
 结合深度图中的锤柄、支架空间、接近及闭合方向、持握稳定性和敲击需求判断。
@@ -73,7 +78,7 @@ def scene_context(bank, scene_id, model, profile, gripper, depth_offset=0.0):
                      for name in profile["support_frame"]["model_geoms"]]))
     candidates = []
     start, end = bank["offsets"][scene_id:scene_id + 2]
-    for candidate_id in range(int(start), int(end)):
+    for candidate_id in [int(start + bank["scores"][start:end].argmax())]:
         raw = {key: bank[key][candidate_id].tolist()
                for key in ("translations", "rotations", "depths", "widths", "scores")}
         mount_position = bank["hammer_pos"][scene_id] + body_rotation.apply(bank["local_pos"][candidate_id])
@@ -117,11 +122,10 @@ def prepare_scene(bank, scene_id, model, profile, gripper, data_file, scene_file
     visual["camera_quaternion_order"] = "wxyz"
     visual["rgb_intrinsics"] = (bank["intrinsics"][scene_id] * 8).tolist()
     visual, images = rgbd_inputs(visual, scene_file.parent, (0.1, 2.0))
-    scene_file.write_text(json.dumps(visual, ensure_ascii=False, indent=2) + "\n")
     return scene_context(bank, scene_id, model, profile, gripper, depth_offset), visual, images[1:]
 
 
-def grasp_request(context, visual, priors=None):
+def grasp_request(context, visual, policy_mount_pose_world, priors=None):
     candidates = context["anygrasp_candidates"]
     fields = list(candidates[0])
     depth_camera = {key: visual[key] for key in (
@@ -129,7 +133,8 @@ def grasp_request(context, visual, priors=None):
         "camera_quaternion_order", "camera_frame", "depth_unit", "depth_invalid", "depth_visualization")}
     request = _round_numbers(dict(anygrasp_candidates=dict(
         fields=fields, rows=[[item[key] for key in fields] for item in candidates]),
-        depth_camera=depth_camera, candidate_extra_depth_m=context["candidate_extra_depth_m"]))
+        depth_camera=depth_camera, policy_mount_pose_world=policy_mount_pose_world,
+        candidate_extra_depth_m=context["candidate_extra_depth_m"]))
     if priors is not None:
         request["retrieved_priors"] = _round_numbers(priors)
     schema = object_schema(candidate_id=dict(type="integer", enum=[item["candidate_id"] for item in candidates]),
@@ -138,8 +143,8 @@ def grasp_request(context, visual, priors=None):
     return request, schema
 
 
-def grasp_decision(bank, scene_id, candidates, result, response_id, priors, extra_depth):
-    candidate = candidates[result["candidate_id"] - int(bank["offsets"][scene_id])]
+def grasp_decision(scene_id, candidates, result, response_id, priors, extra_depth):
+    candidate = candidates[0]
     final_grasp = {key: np.asarray([result[key]]) for key in ("translations", "rotations", "widths", "depths")}
     execution_pose = candidate_to_mount(final_grasp, 0, extra_depth=extra_depth)
     return dict(scene_id=scene_id, **result, candidate_index=candidate["candidate_index"],
@@ -148,9 +153,9 @@ def grasp_decision(bank, scene_id, candidates, result, response_id, priors, extr
                 action=[0.0] * 6, response_id=response_id, retrieved_priors=priors)
 
 
-def generate_grasps(data_file, scenes, model, knowledge, config_file, directory, *,
+def generate_grasps(data_file, scenes, model, knowledge, config_file, policy_grasps, *,
                     concurrency=4, extra_depth=0.03):
-    """按测试场景生成新抓姿，保留原始候选和知识来源供评估记录。"""
+    """融合最高分抓姿、权重抓姿和先验，临时场景文件随调用清理。"""
     with np.load(data_file) as source:
         bank = dict(source)
     config = yaml.safe_load(config_file.read_text())
@@ -159,26 +164,22 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, directory,
     profile["gripper_profile"]["candidate_extra_depth_m"] = extra_depth
     prompt = PROMPT.replace("0.03", f"{extra_depth:g}")
     gripper = gripper_geometry(profile)
-    directory.mkdir(parents=True, exist_ok=True)
     decisions = {}
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+    with TemporaryDirectory(prefix="hammer_vlm_") as temporary, ThreadPoolExecutor(max_workers=concurrency) as pool:
         pending = {}
         for scene_id in scenes:
-            scene_file = directory / "scenes" / f"scene_{scene_id:04d}.json"
+            scene_file = Path(temporary) / f"scene_{scene_id:04d}.json"
             context, visual, images = prepare_scene(
                 bank, scene_id, model, profile, gripper, data_file, scene_file, depth_offset)
             priors = retrieve_priors(knowledge)["retrieved_priors"]
-            request, schema = grasp_request(context, visual, priors)
-            (directory / scene_file.with_suffix(".input.json").name).write_text(
-                json.dumps(request, ensure_ascii=False, indent=2) + "\n")
-            future = pool.submit(design, config, prompt, request, images, schema=schema, name="grasp_selection",
-                                 diagnostic_path=directory / f"scene_{scene_id:04d}.response_error.json")
+            request, schema = grasp_request(context, visual, policy_grasps[scene_id], priors)
+            future = pool.submit(design, config, prompt, request, images, schema=schema, name="grasp_selection")
             pending[future] = (scene_id, context["anygrasp_candidates"], priors)
         for future in as_completed(pending):
             scene_id, candidates, priors = pending[future]
             result, response_id = future.result()
             decisions[scene_id] = grasp_decision(
-                bank, scene_id, candidates, result, response_id, priors, extra_depth)
+                scene_id, candidates, result, response_id, priors, extra_depth)
             print(f"vlm_prior: scene={scene_id}, candidate={result['candidate_id']}, reason={result['reason']}",
                   flush=True)
     return [decisions[scene_id] for scene_id in scenes]

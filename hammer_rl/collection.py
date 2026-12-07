@@ -262,11 +262,11 @@ class HammerTrainingEnv(_HammerGraphEnv):
         self.episode_length_buf[ids] = 1
         grasp = self._grasp
         grasp.values["hold_fraction"][ids] = grasp.hold_fraction(ids)
+        self.termination_manager.compute()
+        reward = self.reward_manager.compute(dt=self.step_dt)[ids]
         metrics = {name: cfg.func(self, **cfg.params)[ids] for name, cfg in self.cfg.metrics.items()
                    if not cfg.per_substep}
         metrics["collect"] = self.force_sum[ids] / self.ticks[ids]
-        self.termination_manager.compute()
-        reward = self.reward_manager.compute(dt=self.step_dt)[ids]
         # 原生管理器整批计算。尚在执行的单动作回合还没有发生奖励转移。
         for total in self.reward_manager._episode_sums.values():
             total.masked_fill_(~self.finished_ids_mask, 0)

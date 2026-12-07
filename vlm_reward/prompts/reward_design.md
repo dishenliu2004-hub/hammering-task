@@ -1,16 +1,15 @@
 # 为训练场景库设计锤击奖励
 
-任务是在一次抓姿决策后，沿固定轨迹执行三次锤击和卸载。为训练场景库的所有场景生成同一份 V2.0 奖励配方。参考图依次为人手抓锤照片、OmniPicker 夹爪结构图、敲击过程图，各组张数见 `reference_image_counts` 的 `hand`、`gripper`、`hit_process`。
+任务是在一次抓姿决策后，沿固定轨迹执行三次锤击和卸载。在同一次请求中，先分析 ContactPose 人手接触，再建立关节对应、生成夹爪抓姿，最后为训练场景库的所有场景生成同一份 V3.0 奖励程序。参考图依次为人手抓锤照片、OmniPicker 夹爪结构图、敲击过程图、ContactPose 热力图，各组张数见 `reference_image_counts` 的 `hand`、`gripper`、`hit_process`、`contactpose`。最后三张热力图依次为斜视、俯视和对侧视图，展示同一条记录。
 
-用人手照片和 `mapping_latent` 中的 `hand_grasp`、`contact_prior` 判断沿柄抓持位置、掌侧承托和拇指与其余手指的对向包覆。在夹爪结构图中辨认宽指、窄指和内侧接触面，结合 `gripper` 的欠驱动耦合与弹簧，按 `mapped_grasp.pose_candidates` 中每个开爪位姿自身的 `keypoint_correspondences`，判断两指从哪一侧接触并包住锤柄。人手关键点 8 为食指尖，4 为拇指尖。
+## 从关节与热力图生成仿生抓姿
 
-敲击过程图中的六格从左到右展示一次挥击。观察锤柄朝向和锤头从举起到下挥的路径，判断怎样的沿柄位置和闭合方向有利于抬升搬运、三次挥击、两次恢复及最终卸载前的持续持有，据此选择几何辅助项与持有奖励。实际包覆和持有效果由仿真指标衡量。
+1. 读取 `mapping_evidence.hand_grasp` 的 21 个关节名称、坐标和骨架连接，与热力图上的编号逐一对应。`contact_evidence.bone_contacts` 给出正热力值顶点到最近骨段的官方几何关联：骨段两端关节编号、顶点数、热力均值和最大值、热力加权位置、到骨段的平均和最小距离。未列出的骨段没有关联的正热力值顶点。结合空间距离、热区和人手包覆关系，判断主要承力关节及各自承担的对向夹持、包覆或掌侧承托作用，输出 `load_bearing_joints`，每项包含 `hand_joint_index`、`role` 和引用接触证据的 `evidence`。最近骨段关联只描述空间邻近，顶点数量不代表受力大小；热力值为相对接触强度，承力角色属于推断，不输出牛顿力值。用户照片作为补充抓持参考，其姿态不必与 ContactPose 记录完全相同。
+2. 读取 `mapping_evidence.gripper` 和夹爪结构图，结合 `keypoint_names` 与同下标的 `keypoints_G_m`、关节所属连杆、骨架、接触部位、耦合约束和弹簧，确定可由宽指、窄指和基座实现的承力与包覆功能。输出 `joint_correspondences`，每项包含 `hand_joint_indices`、`gripper_keypoint_index` 和功能说明 `role`。对应允许一个人手关节组映射到一个夹爪关键点；由接触证据和机构决定分组，不固定拇指或食指与某侧指尖的配对。关键点 0 的 `base_support_center` 是基座前端支撑面中心，不是基座位姿原点。
+3. 根据上述承力部位与对应，直接生成一个适合目标锤柄的夹爪整体参考位姿，输出 `rotation_OG`、`base_pos_O_m` 和正的 `u_sigma_RL`。坐标系原点为锤柄中点，+X 从靠锤头端指向柄自由端，+Z 朝平敲击面，+Y = +Z × +X。`rotation_OG` 为右手正交 3×3 旋转矩阵，按行输出；`p_O = rotation_OG @ p_G + base_pos_O_m`。`base_pos_O_m` 是夹爪 `base_link` 原点在目标工具系的位置，单位 m。源人手与热力图保留源物体尺度，源柄长见 `coordinates.source_handle_length_m`；目标 `handle_size_m` 为训练缓存的平均 `[半径, 半长]`，按目标尺寸适配抓持位置与包覆空间。夹爪关键点处于 XML 的 home 开爪状态，输出整体参考位姿，不独立指定被动关节角度。`home_tcp_offset_G_m` 表示 home 状态两侧接触 Site 中点相对基座的偏移，变换后的计划中心应位于目标锤柄的抓持区域。`u_sigma_RL` 表示允许抓持区域的一倍标准差，采用 `x / 目标柄半长` 的无量纲尺度。
 
-## 设计离线奖励
+## 设计奖励程序
 
-- 以 `task_success` 为主要正向终局目标，优先保证三次有效命中和卸载前持续持有。用负权重的 `drop` 惩罚脱手。按任务描述提高击打力度时，使用 `force` 的现有尺度或 `force_mean_min`，以 `grasp_before_swing` 门控。选择 `force` 时省略重复计分的 `impact_impulse`。
-- 用 `capture`、`lift_progress` 或 `lift_success` 提供闭合和抬升阶段的反馈。用正权重的 `wrap` 鼓励闭合时形成包络，并在后续阶段维持有效顶靠。`wrap` 已按有效抬升等条件门控。结合 `stability`、`hold_fraction` 或 `recovery_hold` 鼓励抓持持续。`capture` 只统计闭合时有效接触的侧数，因此只作为早期辅助信号。
-- `prior_region`、`prior_axis` 和 `orientation` 作为几何辅助项。`distance` 只反映夹持中心沿柄轴到锤头的距离，适合弱化使用。若靠近自由端与包覆或持有目标冲突，可省略该项。
-- 每项给出 `id`、`weight`、`formula`、`params` 和 `gate`。从 `available_terms` 选择 `id`，每个 `id` 最多一次。从 `available_formulas` 选择已有公式，按说明填写有序参数数组。`gate` 只能取 `none`、`lift_success` 或 `grasp_before_swing`，`prior_gaussian` 和 `prior_axis_power` 必须使用 `lift_success`。只输出结构化配方，不生成 Python 代码或新指标。
+以用户的 `description` 为目标。从照片、热力图、夹爪机构和敲击过程推断哪些可测量的变化能解释抓姿的效果。自主提出假设，用本次仿真的物理信号定义所需指标、数学算子和最终的非线性关系。可以利用映射先验，也可以让物理观测独立决定回报。抓姿是回合内唯一的策略决策，抬升、三击、两次恢复和卸载均由固定轨迹执行。
 
-输出 `terms`、不超过 300 字符的中文 `rationale` 和 `preview_candidate`。根据关键点对应、夹爪接触面与挥击时的持有需求，为对照图选择一个候选，输出它在 `pose_candidates` 中从 0 开始的下标。理由只概括奖励的任务优先级及抓持关系对算子选择的主要影响，不逐项展开或复述输入。
+输出 `bionic_mapping`、完整奖励程序和简短中文 `rationale`。理由应说明程序将怎样区分两次表现不同的尝试，以及这种区别与任务目标的关系。

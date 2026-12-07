@@ -18,7 +18,7 @@ from .collection import HammerTrainingEnv
 from .env_cfg import make_env_cfg
 from generation.curriculum import SGS_PARAMS
 from generation.resets import restore_start
-from generation.rewards import mean_strike_force
+from generation.measurements import mean_strike_force
 from .rl_cfg import ROLLOUT_STEPS, ppo_cfg
 
 

@@ -17,34 +17,35 @@ from mjlab.utils.lab_api.math import quat_apply
 
 from .collection import HammerCollectionEnv, candidate_batches
 from .env_cfg import make_env_cfg
-from generation.actions import local_residual
-from generation.rewards import mean_strike_force
+from generation.actions import local_residual, refine_pose
+from generation.measurements import mean_strike_force
 from generation.observations import sync_data
 from .inference import load_models
 
 
 class _TerminalMetrics(RecorderTerm):
     def record_pre_reset(self, env_ids):
-        values = self._env.action_manager.get_term("grasp").values
+        grasp = self._env.action_manager.get_term("grasp")
+        values = grasp.values if grasp.vlm_signals is None else {**grasp.values, **grasp.vlm_signals.diagnostics}
         self.values = {name: value.clone() for name, value in values.items()}
 
 
 @torch.no_grad()
 def save_feedback(env, wrapper, data, rows, actions, directory):
     """从本次评价选取阶段进展最低和最高的尝试，按原场景、候选和动作回放。"""
-    progress = ("task_success", "hit_progress", "grasp_before_swing", "lift_success", "hold_fraction", "capture")
+    term = env.action_manager.get_term("grasp")
+    progress = (("task_success", "hit_count", "lift_height") if term.vlm_signals is not None else
+                ("task_success", "hit_progress", "grasp_before_swing", "lift_success", "hold_fraction", "capture"))
     ranked = sorted(range(len(rows)), key=lambda i: tuple(rows[i][name] for name in progress))
     indices = [ranked[0], ranked[-1]] if len(ranked) > 1 else ranked
     pairs = [(rows[i]["scene_id"], rows[i]["candidate_id"]) for i in indices]
-    term = env.action_manager.get_term("grasp")
     stages = {getattr(term, stage): stage for stage in ("closure_end", "lift_end", "swing_start", "swing_end")}
     outcome_names = (
         "lift_success", "grasp_before_swing", "wrap", "seat_closure", "seat_lift", "seat_before_swing",
         "stability", "translation_drift", "rotation_drift", "drop", "recovery_hold", "strike_force_1",
         "strike_force_2", "strike_force_3", "task_success", "hit_progress", "hold_fraction",
     )
-    if env.cfg.reward_recipe is not None:
-        outcome_names += ("prior_region", "prior_axis", "grasp_u_rl", "grasp_axis_cos2")
+    outcome_names = tuple(name for name in outcome_names if name in term.values)
     directory.mkdir(parents=True, exist_ok=True)
     index = []
     with mujoco.Renderer(env.sim.mj_model, height=240, width=320) as renderer:
@@ -84,7 +85,6 @@ def main():
     parser.add_argument("--knowledge", type=Path, default=Path("weight/prior_dataset/test_002/prior_knowledge.jsonl"))
     parser.add_argument("--vlm-config", type=Path, default=Path("vlm_reward/configs/vlm.yaml"))
     parser.add_argument("--vlm-concurrency", type=int, default=4)
-    parser.add_argument("--vlm-output-dir", type=Path, help="保存 VLM 场景输入和抓姿决策")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--episodes", type=int, default=32, help="最多评估的场景数，0 为全部")
     parser.add_argument("--num-envs", type=int, default=16)
@@ -107,7 +107,7 @@ def main():
     if scenes.size == 0:
         parser.error("指定划分下没有抓取候选")
     reward_recipe = None
-    if args.policy == "trained":
+    if args.policy == "trained" or args.selection == "vlm_prior":
         saved = json.loads((args.checkpoint.parent / "run_config.json").read_text())
         args.hammer_head_extra_mass = saved["hammer_head_extra_mass"]
         reward_recipe = saved.get("reward_recipe")
@@ -127,19 +127,28 @@ def main():
         depth_offset = torch.zeros_like(bank["local_pos"])
         depth_offset[:, 2] = args.grasp_depth_offset
         bank["local_pos"] += quat_apply(bank["local_quat"], depth_offset)
-        decisions = None
+        if args.policy == "trained" or args.selection == "vlm_prior":
+            policy, _ = load_models(args.checkpoint, args.device)
         if args.selection == "vlm_prior":
             from .vlm_grasp_selection import generate_grasps, update_candidates
 
-            decision_directory = args.vlm_output_dir or (
-                args.output.parent if args.output else Path("weight/hammer_rl")) / "vlm_prior"
+            policy_grasps = {}
+            env.seed(args.seed)
+            for first, selected in candidate_batches(env, pairs, len(scenes)):
+                with torch.no_grad():
+                    positions, quaternions, _ = refine_pose(
+                        env.hammer.seed_pos, env.hammer.seed_quat,
+                        policy(wrapper.get_observations()), cfg.actions["grasp"])
+                for i in range(min(count, len(scenes) - first)):
+                    policy_grasps[int(selected[i, 0])] = dict(
+                        position_m=positions[i].cpu().tolist(),
+                        quaternion_xyzw=quaternions[i, [1, 2, 3, 0]].cpu().tolist())
             decisions = generate_grasps(
                 args.data_file, scenes.tolist(), env.sim.mj_model, args.knowledge, args.vlm_config,
-                decision_directory, concurrency=args.vlm_concurrency,
+                policy_grasps, concurrency=args.vlm_concurrency,
                 extra_depth=0.03 + args.grasp_depth_offset)
             pairs = update_candidates(bank, decisions)
-        if args.policy == "trained":
-            policy, _ = load_models(args.checkpoint, args.device)
+            policy = None
         env.seed(args.seed)
         print(f"Evaluation: policy={args.policy}, selection={args.selection}, "
               f"scenes={len(scenes)}", flush=True)
@@ -180,8 +189,6 @@ def main():
                     _, reward, _, _ = wrapper.step(action)
                     captured = env.recorder_manager.get_term("terminal").values
                 for i in range(min(count, len(scenes) - first)):
-                    if decisions is not None:
-                        decisions[first + i]["action"] = action[i].cpu().tolist()
                     rows.append(dict(scene_id=selected[i][0], candidate_id=selected[i][1],
                         reward=float(reward[i]), **{key: float(value[i]) for key, value in captured.items()}))
                 print(f"Evaluated {len(rows)}/{len(scenes)} episodes", flush=True)
@@ -201,9 +208,6 @@ def main():
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             np.savez(args.output, residual=torch.cat(residuals).cpu().numpy(), **metrics)
-        if decisions is not None:
-            (decision_directory / "decisions.jsonl").write_text(
-                "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in decisions), encoding="utf-8")
     finally:
         env.close()
 

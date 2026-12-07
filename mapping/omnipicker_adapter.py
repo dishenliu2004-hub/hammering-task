@@ -54,15 +54,24 @@ def gripper_description(xml):
     geom_names = [model.geom(i).name for i in range(model.ngeom)
                   if model.geom_contype[i] or model.geom_conaffinity[i]]
     springs = [i for i in range(model.njnt) if model.jnt_stiffness[i] > 0]
+    keypoint_names = ["base_support_center"]
+    for side, site in zip(FINGER_SIDES, CONTACT_SITES):
+        keypoint_names.extend(f"hand_{side}{i}_joint" for i in (1, 2, 3))
+        keypoint_names.extend((site, f"hand_{side}_loop_joint", f"hand_{side}_loop_tip"))
     return dict(name="omnipicker", type="underactuated_two_finger", actuator_count=model.nu,
         actuators=[dict(name=model.actuator(i).name, ctrlrange=model.actuator_ctrlrange[i].tolist())
                    for i in range(model.nu)],
         contact_parts=["proximal", "distal", "tip", "base"],
         collision_geoms=geom_names, contact_sites=list(CONTACT_SITES),
+        joints=[dict(name=model.joint(i).name,
+                     body=model.body(model.jnt_bodyid[i]).name,
+                     parent_body=model.body(model.body_parentid[model.jnt_bodyid[i]]).name,
+                     home_angle_rad=float(data.qpos[model.jnt_qposadr[i]])) for i in range(model.njnt)],
         reference_rotation=reference.tolist(),
         home_tcp_offset_G_m=home_tcp_offset.tolist(),
         passive_springs=[dict(name=model.joint(i).name, stiffness=float(model.jnt_stiffness[i]),
                              springref=float(model.qpos_spring[model.jnt_qposadr[i]])) for i in springs],
         equalities=[dict(name=model.equality(i).name, type=int(model.eq_type[i]),
                          data=model.eq_data[i].tolist()) for i in range(model.neq)],
-        keypoints_G_m=points.tolist(), links=links, loop_links=loops, contact_keypoint_indices=tips)
+        keypoints_G_m=points.tolist(), keypoint_names=keypoint_names,
+        links=links, loop_links=loops, contact_keypoint_indices=tips)
