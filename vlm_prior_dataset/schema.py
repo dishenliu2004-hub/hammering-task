@@ -1,7 +1,7 @@
 """数据字段契约和 Responses Structured Outputs；不增加运行时校验层。"""
 
-SCHEMA_VERSION = "1.0"
-PRIOR_SCHEMA_VERSION = "2.0"
+SCHEMA_VERSION = "2.0"
+PRIOR_SCHEMA_VERSION = "3.0"
 
 
 def object_schema(**properties):
@@ -33,8 +33,13 @@ EPISODE_SCHEMA = object_schema(
     source=object_schema(
         collection_id=STRING, run_id=STRING, checkpoint=STRING, data_file=STRING,
         split=dict(type="string", enum=["train", "eval"]),
+        collection_split=dict(type="string", enum=["train", "eval", "all"]),
         reward_recipe={"type": ["string", "null"]}, episode_index=INTEGER,
         source_type=STRING, trajectory_type=STRING, tool_id=STRING, tool_family=STRING, task_family=STRING),
+    scene=object_schema(
+        scene_id=INTEGER, tool_pose_world=POSE, support_pose_world=POSE,
+        tool_pose_in_support_frame=POSE, support_geometry={"type": "object"},
+        camera_intrinsics=array_schema(NUMBER, 4), camera_pose_world=POSE),
     tool=object_schema(
         tool_id=STRING, tool_family=STRING, tool_subfamily=STRING, task_family=STRING, profile_id=STRING,
         graspable_part_type=STRING, functional_part_type=STRING, gripper_profile=STRING,
@@ -46,7 +51,9 @@ EPISODE_SCHEMA = object_schema(
             frame=STRING, extra_depth_m=NUMBER),
         seed_pos=VECTOR, seed_quat=array_schema(NUMBER, 4), final_pos=VECTOR,
         final_quat=array_schema(NUMBER, 4), pregrasp_pos=VECTOR, world_quaternion_order=STRING,
-        seed_pose_tool=POSE, final_pose_tool=POSE, pregrasp_pose_tool=POSE,
+        seed_pose_tool=POSE, seed_pregrasp_pose_tool=POSE,
+        seed_approach_axis_tool=VECTOR, seed_closing_axis_tool=VECTOR,
+        final_pose_tool=POSE, pregrasp_pose_tool=POSE,
         action_raw=array_schema(NUMBER, 6), anygrasp_depth_m=NUMBER, candidate_extra_depth_m=NUMBER,
         delta_translation_local_m=VECTOR, delta_rotation_axis_angle_local_rad=VECTOR,
         approach_axis_tool=VECTOR, closing_axis_tool=VECTOR, closing_axis_source=STRING,
@@ -56,6 +63,7 @@ EPISODE_SCHEMA = object_schema(
     outcome=object_schema(**{key: NUMBER for key in OUTCOME_FIELDS},
                           strike_force_n=array_schema(NUMBER, 3)),
     visual_evidence=array_schema({"type": "object"}),
+    episode_metrics={"type": "object"},
     features={"type": "object"},
 )
 
@@ -64,11 +72,31 @@ PRIOR_SCHEMA = object_schema(
     knowledge_level=dict(type="string", enum=["tool_instance", "tool_family", "shared_geometry"]),
     observed_pattern=STRING,
     grasp_strategy=STRING,
+    target_metrics=array_schema(STRING),
     applicability=array_schema(STRING),
     limitations=array_schema(STRING),
+    confidence=dict(type="string", enum=["low", "medium", "high"]),
+    supporting_scene_ids=array_schema(INTEGER),
+    counterexample_scene_ids=array_schema(INTEGER),
 )
 
 
-def extraction_schema():
-    """VLM 每批最多生成三条仅含五个字段的先验。"""
-    return object_schema(priors=dict(type="array", maxItems=3, items=PRIOR_SCHEMA))
+def extraction_schema(scene_ids, prior_max_items=12, expected_scene_count=256):
+    """同一请求完成全部场景评价、新知识提炼和历史知识协调。"""
+    prior = object_schema(proposal_id=STRING, **PRIOR_SCHEMA["properties"])
+    assessment = object_schema(
+        scene_id=dict(type="integer", enum=scene_ids),
+        placement_suitability=dict(type="string", enum=["good", "conditional", "poor"]),
+        confidence=dict(type="string", enum=["low", "medium", "high"]),
+        placement_reasons=array_schema(STRING),
+        top_candidate_feasibility=dict(type="string", enum=["feasible", "conditional", "infeasible"]),
+        candidate_reasons=array_schema(STRING), visual_limitations=array_schema(STRING))
+    action = object_schema(
+        proposal_id=STRING,
+        decision=dict(type="string", enum=["add", "update", "merge", "retain", "conflict", "supersede"]),
+        target_knowledge_ids=array_schema(STRING), rationale=STRING,
+        updated_prior=dict(anyOf=[PRIOR_SCHEMA, {"type": "null"}]))
+    return object_schema(
+        placement_assessments=array_schema(assessment, expected_scene_count),
+        priors=dict(type="array", maxItems=prior_max_items, items=prior),
+        knowledge_actions=dict(type="array", maxItems=prior_max_items, items=action))

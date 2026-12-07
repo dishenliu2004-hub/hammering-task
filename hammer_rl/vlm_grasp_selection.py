@@ -48,7 +48,7 @@ planned_grasp_center_tool_m 是计划中心而非实测接触点；grasp_region_
 返回的 depths 仅为调整后的 AnyGrasp 原始深度，不预加这 0.03 米。
 执行端会统一完成开度标定、TCP 到基座转换，并且只叠加一次额外深入量。
 结合深度图中的锤柄、支架空间、接近及闭合方向、持握稳定性和敲击需求判断。
-如果输入含 retrieved_priors，读取全部五字段知识，结合 knowledge_level、applicability 和 limitations
+如果输入含 retrieved_priors，读取全部现有知识内容字段，结合 knowledge_level、applicability、limitations、目标指标和证据
 判断其对当前场景的适用性，再指导调整；未验证的跨工具迁移只作为假设。
 返回来源 candidate_id、最终绝对抓姿 translations、rotations、widths、depths，
 以及不超过40字符的中文短句 reason，仅说明主要选择或调整依据，不逐候选比较或展开推导。

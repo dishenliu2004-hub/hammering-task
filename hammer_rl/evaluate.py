@@ -28,6 +28,9 @@ class _TerminalMetrics(RecorderTerm):
         grasp = self._env.action_manager.get_term("grasp")
         values = grasp.values if grasp.vlm_signals is None else {**grasp.values, **grasp.vlm_signals.diagnostics}
         self.values = {name: value.clone() for name, value in values.items()}
+        for index in range(3):
+            self.values[f"hit_{index + 1}"] = grasp.strike_hits[:, index].clone()
+            self.values[f"strike_impulse_{index + 1}"] = grasp.strike_impulse[:, index].clone()
 
 
 @torch.no_grad()

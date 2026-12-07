@@ -1,4 +1,4 @@
-"""按文件顺序读取全部五字段先验，供现有 VLM 请求判断适用性。"""
+"""读取全部 active 知识内容，供现有 VLM 请求判断适用性。"""
 
 import argparse
 import json
@@ -8,12 +8,13 @@ from .schema import PRIOR_SCHEMA
 
 
 def retrieve_priors(knowledge_file):
-    """返回全部先验，仅保留知识 Schema 中的五个字段。"""
+    """兼容旧五字段知识，不向下游传递内部管理字段。"""
     priors = []
     with Path(knowledge_file).open() as stream:
         for line in stream:
             prior = json.loads(line)
-            priors.append({key: prior[key] for key in PRIOR_SCHEMA["properties"]})
+            if prior.get("status", "active") == "active":
+                priors.append({key: prior[key] for key in PRIOR_SCHEMA["properties"] if key in prior})
     return dict(retrieved_priors=priors)
 
 

@@ -1,9 +1,10 @@
-"""只使用通用 Episode 和 Tool Profile 的几何归一化、分组与物理统计。"""
+"""通用几何特征与完整任务的离线统计；成功判据沿用环境。"""
 
 from collections import defaultdict
 
 import numpy as np
 from scipy.spatial.transform import Rotation
+from scipy.stats import spearmanr
 
 
 def pose(position, rotation):
@@ -60,108 +61,182 @@ def extract_features(episode, profile):
         tool_mass_kg=geometry["tool_mass_kg"], tool_inertia=geometry["tool_inertia_kg_m2"],
         load_direction_tool=load.tolist(),
         grasp_to_functional_end_distance=float(np.linalg.norm(center - functional)),
-        outcome=episode["outcome"],
+        grasp_to_functional_end_distance_normalized=float(np.linalg.norm(center - functional) / length),
+        grasp_to_center_of_mass_distance_normalized=float(
+            np.linalg.norm(center - geometry["center_of_mass_tool_m"]) / length),
     )
-
-
-def group_episodes(episodes):
-    """按功能、夹爪和粗粒度无量纲/场景几何分组，允许不同工具进入同组。"""
-    groups = defaultdict(list)
-    for episode in episodes:
-        tool, feature = episode["tool"], episode["features"]
-        geometry = tuple(round(feature[key] / step) for key, step in (
-            ("graspable_aspect_ratio", 2.0), ("width_to_gripper_aperture", 0.25),
-            ("functional_end_offset_normalized", 1.0),
-            ("graspable_axis_support_angle_deg", 30.0), ("task_load_axis_support_angle_deg", 30.0)))
-        key = (episode["source"]["task_family"], tool["gripper_profile"],
-               tool["graspable_part_type"], tool["tool_family"], *geometry)
-        groups[key].append(episode)
-    return list(groups.values())
 
 
 def outcome_category(episode):
     result = episode["outcome"]
     if result["task_success"]:
         return "task_success"
+    if result["capture"] == 0:
+        return "capture_failure"
+    if result["capture"] < 1:
+        return "partial_capture"
     if not result["lift_success"]:
         return "lift_failure"
     if result["drop"]:
         return "post_lift_drop"
-    if result["grasp_before_swing"] and result["hit_progress"] == 0:
-        return "stable_no_hit"
-    return "other"
-
-
-def representative_episodes(episodes, count):
-    """交错覆盖结果类别和工具实例，优先取有视觉证据的样本。"""
-    categories = defaultdict(list)
-    for episode in sorted(episodes, key=lambda item: not bool(item["visual_evidence"])):
-        categories[outcome_category(episode), episode["tool"]["tool_id"]].append(episode)
-    selected = []
-    for index in range(max(map(len, categories.values()))):
-        for category in categories.values():
-            if index < len(category):
-                selected.append(category[index])
-    return selected[:count]
-
-
-def statistics(episodes):
-    """成功判据沿用环境；stable_grasp_rate 表示已有 grasp_before_swing 指标。"""
-    features = [episode["features"] for episode in episodes]
-    result = dict(
-        episode_count=len(episodes),
-        unique_scene_count=len({(episode["source"]["data_file"], episode["scene"]["scene_id"])
-                                for episode in episodes}),
-        unique_tool_count=len({episode["tool"]["tool_id"] for episode in episodes}),
-    )
-    for output, metric in (("lift_success_rate", "lift_success"),
-                           ("stable_grasp_rate", "grasp_before_swing"),
-                           ("drop_rate", "drop"), ("task_success_rate", "task_success"),
-                           ("hit_progress_mean", "hit_progress")):
-        result[output] = float(np.mean([episode["outcome"][metric] for episode in episodes]))
-    for output, field in (("grasp_region_s", "grasp_region_s"),
-                          ("depth_adjustment_m", "depth_adjustment_m"),
-                          ("depth_adjustment_normalized", "depth_adjustment_normalized"),
-                          ("translation_delta", "translation_delta_local_m"),
-                          ("rotation_delta", "rotation_delta_local_rad")):
-        values = np.asarray([feature[field] for feature in features])
-        result[output + "_median"] = np.median(values, axis=0).tolist()
-        result[output + "_iqr"] = (np.quantile(values, .75, axis=0) - np.quantile(values, .25, axis=0)).tolist()
-    axes = np.asarray([feature["approach_axis_tool"] for feature in features])
-    bins, counts = np.unique(np.round(axes / .25).astype(int), axis=0, return_counts=True)
-    result["approach_axis_distribution"] = [dict(axis_bin_center=(axis * .25).tolist(), count=int(count))
-                                            for axis, count in zip(bins, counts)]
-    result["depth_adjustment_statistics"] = {
-        key: result[key] for key in ("depth_adjustment_m_median", "depth_adjustment_m_iqr",
-                                    "depth_adjustment_normalized_median", "depth_adjustment_normalized_iqr")}
-    result["grasp_region_statistics"] = {
-        key: result[key] for key in ("grasp_region_s_median", "grasp_region_s_iqr")}
-    return result
-
-
-def validation_status(episodes):
-    counts = statistics(episodes)
-    if counts["unique_tool_count"] > 1:
-        return "cross_tool_candidate"
-    if counts["unique_scene_count"] > 1:
-        return "within_tool_supported"
-    return "single_tool_only"
+    if not result["grasp_before_swing"]:
+        return "hold_failure"
+    return "strike_failure"
 
 
 NORMALIZED_GEOMETRY = ("graspable_aspect_ratio", "width_to_gripper_aperture",
                        "functional_end_offset_normalized")
-SCENE_GEOMETRY = ("support_normal_tool", "approach_axis_support", "graspable_axis_support",
-                  "task_load_axis_support", "tool_position_support_normalized")
+GRASP_METRICS = ("capture", "lift_success", "grasp_before_swing", "hold_fraction", "wrap", "stability",
+                 "translation_drift_m", "rotation_drift_rad", "drop")
+STRIKE_METRICS = ("hit_progress", "hit_count", "mean_force", "peak_force", "impact_impulse",
+                  "recovery_hold", "task_success")
+FEATURE_FIELDS = (*NORMALIZED_GEOMETRY, "grasp_region_s", "grasp_region_s_unclipped",
+                  "approach_axis_tool", "closing_axis_tool", "depth_adjustment_normalized",
+                  "translation_delta_local_m", "rotation_delta_local_rad",
+                  "grasp_to_functional_end_distance", "grasp_to_functional_end_distance_normalized",
+                  "grasp_to_center_of_mass_distance_normalized", "tool_mass_kg", "tool_inertia",
+                  "tool_position_support_normalized", "graspable_axis_support_angle_deg",
+                  "task_load_axis_support_angle_deg")
 
 
-def retrieval_features(episodes):
-    return dict(
-        task_family=episodes[0]["source"]["task_family"],
-        gripper_profile=episodes[0]["tool"]["gripper_profile"],
-        tool_family=episodes[0]["tool"]["tool_family"],
-        graspable_part_type=episodes[0]["tool"]["graspable_part_type"],
-        geometry_features={key: float(np.mean([episode["features"][key] for episode in episodes]))
-                           for key in NORMALIZED_GEOMETRY},
-        scene_geometry_features={key: np.mean([episode["features"][key] for episode in episodes], axis=0).tolist()
-                                 for key in SCENE_GEOMETRY},
+def _summary(values, rng):
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values)]
+    n = len(values)
+    if n == 0:
+        return dict(n=0)
+    p10, p25, median, p75, p90 = np.quantile(values, [.1, .25, .5, .75, .9])
+    means = rng.choice(values, size=(1000, n)).mean(axis=1)
+    return dict(n=n, mean=float(values.mean()), median=float(median), std=float(values.std()),
+                min=float(values.min()), max=float(values.max()), p10=float(p10), p25=float(p25),
+                p75=float(p75), p90=float(p90), iqr=float(p75 - p25),
+                mean_ci95=np.quantile(means, [.025, .975]).tolist())
+
+
+def _metric_columns(episodes):
+    columns = {key: np.asarray([episode["outcome"][key] if key in episode["outcome"] else
+                               episode["episode_metrics"][key] for episode in episodes], dtype=float)
+               for key in (*GRASP_METRICS, *STRIKE_METRICS)}
+    columns["capture_success"] = (columns["capture"] == 1).astype(float)
+    columns["three_hit_completion"] = (columns["hit_count"] == 3).astype(float)
+    for strike in (1, 2, 3):
+        hit = np.asarray([episode["episode_metrics"][f"hit_{strike}"] for episode in episodes], dtype=float)
+        columns[f"hit_{strike}"] = hit
+        for field in (f"strike_force_{strike}", f"strike_impulse_{strike}"):
+            values = np.asarray([episode["episode_metrics"][field] for episode in episodes], dtype=float)
+            columns[field] = np.where(hit == 1, values, np.nan)
+    for field in ("mean_force", "peak_force", "impact_impulse"):
+        columns[field] = np.where(columns["hit_count"] > 0, columns[field], np.nan)
+    forces = np.stack([columns[f"strike_force_{i}"] for i in (1, 2, 3)], axis=1)
+    for first, second in ((1, 2), (2, 3), (1, 3)):
+        columns[f"force_difference_{second}_minus_{first}"] = forces[:, second - 1] - forces[:, first - 1]
+    consistency = np.full(len(episodes), np.nan)
+    for index, row in enumerate(forces):
+        valid = row[np.isfinite(row)]
+        if len(valid) >= 2 and valid.mean() > 0:
+            consistency[index] = valid.std() / valid.mean()
+    columns["valid_strike_force_cv"] = consistency
+    return columns
+
+
+def _feature_columns(episodes):
+    columns = {}
+    for field in FEATURE_FIELDS:
+        values = np.asarray([episode["features"][field] for episode in episodes], dtype=float)
+        if values.ndim == 1:
+            columns[field] = values
+        else:
+            for index in np.ndindex(values.shape[1:]):
+                columns[field + "_" + "_".join(map(str, index))] = values[(slice(None), *index)]
+    for component in range(4):
+        columns[f"tool_support_quaternion_xyzw_{component}"] = np.asarray([
+            episode["scene"]["tool_pose_in_support_frame"]["quaternion_xyzw"][component]
+            for episode in episodes])
+    return columns
+
+
+def statistics(episodes):
+    """Python 计算数值；bootstrap 为固定种子的 1000 次重采样，关联不代表因果。"""
+    rng = np.random.default_rng(42)
+    metrics, features = _metric_columns(episodes), _feature_columns(episodes)
+    categories = defaultdict(int)
+    for episode in episodes:
+        categories[outcome_category(episode)] += 1
+    result = dict(
+        episode_count=len(episodes),
+        unique_scene_count=len({(e["source"]["data_file"], e["scene"]["scene_id"]) for e in episodes}),
+        unique_tool_count=len({e["tool"]["tool_id"] for e in episodes}),
+        failure_stages=dict(categories),
+        metrics={key: _summary(values, rng) for key, values in metrics.items()},
+        features={key: _summary(values, rng) for key, values in features.items()},
+        bootstrap=dict(resamples=1000, confidence=.95, seed=42),
+        interpretation="场景间观察关联，不代表因果；小样本分组仅作描述。力 N、冲量 N·s、漂移 m/rad。",
+        shaping_metrics=["wrap", "stability", "force", "orientation", "distance"],
     )
+    result["strike_performance_by_hit_count"] = {}
+    for count in range(4):
+        mask = metrics["hit_count"] == count
+        result["strike_performance_by_hit_count"][str(count)] = dict(
+            n=int(mask.sum()), metrics={key: _summary(metrics[key][mask], rng) for key in (
+                *STRIKE_METRICS, "stability", "drop", "strike_force_1", "strike_force_2", "strike_force_3")})
+    correlations, comparisons, quantiles = [], {}, {}
+    targets = ("capture_success", "lift_success", "grasp_before_swing", "drop", "task_success")
+    for name, values in features.items():
+        finite = np.isfinite(values)
+        if finite.sum() < 3 or np.ptp(values[finite]) == 0:
+            continue
+        for metric, outcomes in metrics.items():
+            paired = finite & np.isfinite(outcomes)
+            n = int(paired.sum())
+            if n >= 3 and np.ptp(values[paired]) > 0 and np.ptp(outcomes[paired]) > 0:
+                rho, pvalue = spearmanr(values[paired], outcomes[paired])
+                correlations.append(dict(feature=name, metric=metric, n=n, rho=float(rho), p_value=float(pvalue)))
+        comparisons[name] = {}
+        for target in targets:
+            positive = values[finite & (metrics[target] == 1)]
+            negative = values[finite & (metrics[target] == 0)]
+            comparison = dict(positive=_summary(positive, rng), negative=_summary(negative, rng))
+            if len(positive) >= 2 and len(negative) >= 2:
+                pooled = np.sqrt(((len(positive) - 1) * positive.var(ddof=1) +
+                                  (len(negative) - 1) * negative.var(ddof=1)) /
+                                 (len(positive) + len(negative) - 2))
+                comparison["cohens_d"] = float((positive.mean() - negative.mean()) / pooled) if pooled > 0 else None
+                difference = (rng.choice(positive, (1000, len(positive))).mean(axis=1) -
+                              rng.choice(negative, (1000, len(negative))).mean(axis=1))
+                comparison["mean_difference_ci95"] = np.quantile(difference, [.025, .975]).tolist()
+            comparisons[name][target] = comparison
+        edges = np.unique(np.quantile(values[finite], [0, .25, .5, .75, 1]))
+        quantiles[name] = []
+        for index, (lower, upper) in enumerate(zip(edges[:-1], edges[1:])):
+            mask = finite & (values >= lower) & ((values <= upper) if index == len(edges) - 2 else (values < upper))
+            quantiles[name].append(dict(lower=float(lower), upper=float(upper), upper_inclusive=index == len(edges) - 2,
+                n=int(mask.sum()), outcomes={key: _summary(metrics[key][mask], rng) for key in targets}))
+    result.update(spearman=sorted(correlations, key=lambda item: abs(item["rho"]), reverse=True),
+                  outcome_feature_comparisons=comparisons, feature_quantiles=quantiles)
+    interactions = []
+    for first, second in (("grasp_region_s", "depth_adjustment_normalized"),
+                          ("grasp_to_functional_end_distance_normalized", "tool_mass_kg"),
+                          ("width_to_gripper_aperture", "graspable_axis_support_angle_deg")):
+        x, y = features[first], features[second]
+        xmid, ymid = np.median(x), np.median(y)
+        for xhigh in (False, True):
+            for yhigh in (False, True):
+                mask = ((x > xmid) if xhigh else (x <= xmid)) & ((y > ymid) if yhigh else (y <= ymid))
+                interactions.append(dict(features=[first, second], median_thresholds=[float(xmid), float(ymid)],
+                    above_median=[xhigh, yhigh], n=int(mask.sum()),
+                    outcomes={key: _summary(metrics[key][mask], rng) for key in (*targets, "hit_count", "mean_force")}))
+    result["feature_interactions"] = interactions
+    return result
+
+
+def placement_statistics(episodes, assessments):
+    """场景标签与仿真结果的关联，仅按标签汇总，不做因果解释。"""
+    rng = np.random.default_rng(42)
+    metrics = _metric_columns(episodes)
+    by_scene = {item["scene_id"]: item for item in assessments}
+    return {field: {label: dict(n=sum(mask), metrics={key: _summary(values[mask], rng)
+                                                    for key, values in metrics.items()})
+                    for label in labels
+                    for mask in [[by_scene[e["scene"]["scene_id"]][field] == label for e in episodes]]}
+            for field, labels in (("placement_suitability", ("good", "conditional", "poor")),
+                                  ("top_candidate_feasibility", ("feasible", "conditional", "infeasible")))}

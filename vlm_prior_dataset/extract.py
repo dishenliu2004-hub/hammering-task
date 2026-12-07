@@ -1,44 +1,53 @@
-"""对离线 Episode 分组统计，复用 Responses API 追加结构化先验知识。"""
+"""一次全量 VLM 请求完成场景评价、任务知识提炼和历史知识协调。"""
 
 import argparse
+import base64
+from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageOps
 import yaml
 
 from vlm_reward.api_client import design
 from vlm_reward.rgbd_context import image_input, rgbd_inputs
 
-from .features import (NORMALIZED_GEOMETRY, extract_features, group_episodes, representative_episodes,
-                       statistics, validation_status)
-from .schema import PRIOR_SCHEMA_VERSION, extraction_schema
+from .features import extract_features, placement_statistics, statistics
+from .schema import PRIOR_SCHEMA, PRIOR_SCHEMA_VERSION, extraction_schema
 
 ROOT = Path(__file__).resolve().parent
 
 
-def visual_inputs(episodes, directory, max_images):
+def build_scene_montages(episodes, directory, config):
+    rows, columns = config["montage_rows"], config["montage_columns"]
+    per_image = rows * columns
     images, evidence = [], []
-    for episode in representative_episodes(episodes, len(episodes)):
-        for item in episode["visual_evidence"]:
-            if len(images) == max_images:
-                return images, evidence
-            if item["kind"] in ("stage", "initial_rgb"):
-                with Image.open(directory / item["path"]) as photo:
-                    images.append(image_input(photo.convert("RGB")))
-                evidence.append(dict(episode_id=episode["episode_id"], image_index=len(images) - 1, **item))
-            elif item["kind"] == "initial_depth":
-                context_item = next(value for value in episode["visual_evidence"] if value["kind"] == "scene_context")
-                context_path = directory / context_item["path"]
-                scene = json.loads(context_path.read_text())
-                depth = np.load(directory / item["path"])
-                measured = depth[depth > 0]
-                metadata, rgbd = rgbd_inputs(scene, context_path.parent,
-                                             (float(measured.min()), float(measured.max())))
-                images.append(rgbd[1])
-                evidence.append(dict(episode_id=episode["episode_id"], image_index=len(images) - 1,
-                                     depth_visualization=metadata["depth_visualization"], **item))
+    output = directory / "scene_montages"
+    output.mkdir(parents=True, exist_ok=True)
+    for first in range(0, len(episodes), per_image):
+        montage = Image.new("RGB", (columns * 512, rows * 232), "white")
+        draw = ImageDraw.Draw(montage)
+        for index, episode in enumerate(episodes[first:first + per_image]):
+            item = next(item for item in episode["visual_evidence"] if item["kind"] == "scene_context")
+            context_path = directory / item["path"]
+            scene = json.loads(context_path.read_text())
+            depth = np.load(context_path.parent / scene["depth"])
+            measured = depth[depth > 0]
+            metadata, rgbd = rgbd_inputs(scene, context_path.parent, (float(measured.min()), float(measured.max())))
+            x, y = (index % columns) * 512, (index // columns) * 232
+            draw.text((x + 4, y + 3), f"scene_id={episode['scene']['scene_id']} | RGB / depth (m)", fill="black")
+            for panel, encoded in enumerate(rgbd):
+                with Image.open(BytesIO(base64.b64decode(encoded["image_url"].split(",", 1)[1]))) as photo:
+                    montage.paste(ImageOps.contain(photo.convert("RGB"), (256, 192)), (x + panel * 256, y + 20))
+            scale = metadata["depth_visualization"]
+            draw.text((x + 260, y + 215), f"viridis: {scale['min_m']:.4g} .. {scale['max_m']:.4g} m; black=invalid", fill="black")
+            evidence.append(dict(scene_id=episode["scene"]["scene_id"], image_index=len(images),
+                                 row=index // columns, column=index % columns, depth_visualization=scale))
+        montage.save(output / f"montage_{len(images):02d}.png")
+        images.append(image_input(montage))
     return images, evidence
 
 
@@ -52,50 +61,107 @@ def _round_numbers(value):
     return value
 
 
-def _extraction_context(group, batch, image_evidence):
-    """仅裁剪请求副本，共享工具和场景，保留本地完整 Episode。"""
-    profiles, scene_indices, scenes, records = {}, {}, [], []
-    for episode in batch:
-        tool, source, scene = episode["tool"], episode["source"], episode["scene"]
-        profile_id = tool["profile_id"]
-        if profile_id not in profiles:
-            profile = tool["profile"]
-            profiles[profile_id] = dict(
-                **{key: tool[key] for key in ("tool_id", "tool_family", "task_family",
-                    "graspable_part_type", "functional_part_type", "gripper_profile")},
+def _extraction_context(episodes, statistics_result, historical_priors, image_evidence, expected_scene_count):
+    """仅精简请求副本；实例名称、模型映射和路径保留在本地。"""
+    profiles, records = {}, []
+    for episode in episodes:
+        tool, scene, grasp = episode["tool"], episode["scene"], episode["grasp"]
+        profile_key = tool["profile_id"]
+        if profile_key not in profiles:
+            profiles[profile_key] = dict(
+                profile_ref=len(profiles), object_function="冲击工具", graspable_region="细长握持段",
+                functional_end="偏置冲击功能端", gripper="欠驱动双指夹爪",
                 **{key: tool["tool_frame"][key] for key in ("graspable_axis_tool", "task_load_axis_tool")},
-                **{key: profile["graspable_part"][key] for key in
-                   ("segment_start_semantic", "segment_end_semantic")},
-                candidate_extra_depth_m=profile["gripper_profile"]["candidate_extra_depth_m"],
-            )
-        scene_key = (source["collection_id"], source["data_file"], scene["scene_id"], profile_id)
-        if scene_key not in scene_indices:
-            scene_indices[scene_key] = len(scenes)
-            scenes.append(dict(
-                profile_id=profile_id, split=source["split"],
-                geometry=dict(tool["geometry_features"], **{
-                    key: episode["features"][key] for key in NORMALIZED_GEOMETRY}),
-                tool_pose_in_support_frame=scene["tool_pose_in_support_frame"],
-                support_geometry=scene["support_geometry"],
-            ))
-        anygrasp = episode["grasp"]["anygrasp"]
+                segment_start_semantic="功能端侧", segment_end_semantic="自由端侧",
+                candidate_extra_depth_m=tool["profile"]["gripper_profile"]["candidate_extra_depth_m"])
+        candidate = grasp["anygrasp"]
         records.append(dict(
-            episode_id=episode["episode_id"], scene_ref=scene_indices[scene_key],
-            grasp=dict(anygrasp_depth_m=anygrasp["depths"],
-                       anygrasp_width_m=anygrasp["widths"], anygrasp_score=anygrasp["scores"]),
-            features={key: episode["features"][key] for key in (
-                "grasp_region_s", "grasp_region_s_unclipped", "approach_axis_tool", "closing_axis_tool",
-                "translation_delta_local_m", "rotation_delta_local_rad", "depth_adjustment_normalized",
-                "grasp_to_functional_end_distance")},
-            outcome=episode["outcome"],
+            scene_id=scene["scene_id"], split=episode["source"]["split"],
+            profile_ref=profiles[profile_key]["profile_ref"],
+            geometry=dict(tool["geometry_features"], **{key: tool["tool_frame"][key] for key in (
+                "graspable_segment_start", "graspable_segment_end")}),
+            tool_pose_in_support_frame=scene["tool_pose_in_support_frame"],
+            support_geometry=scene["support_geometry"],
+            planned_top_candidate=dict(
+                score=candidate["scores"], depth_m=candidate["depths"], width_m=candidate["widths"],
+                center_tool_m=grasp["planned_seed_grasp_center_tool_m"],
+                mount_pose_tool=grasp["seed_pose_tool"],
+                pregrasp_pose_tool=grasp["seed_pregrasp_pose_tool"],
+                approach_axis_tool=grasp["seed_approach_axis_tool"], closing_axis_tool=grasp["seed_closing_axis_tool"]),
+            planned_actor_grasp=dict(
+                center_tool_m=grasp["planned_grasp_center_tool_m"],
+                mount_pose_tool=grasp["final_pose_tool"], pregrasp_pose_tool=grasp["pregrasp_pose_tool"]),
+            features=episode["features"], outcome=episode["outcome"],
+            episode_metrics={key: episode["episode_metrics"][key] for key in (
+                "hit_count", "mean_force", "peak_force", "impact_impulse", "recovery_hold",
+                "hit_1", "hit_2", "hit_3", "strike_impulse_1", "strike_impulse_2", "strike_impulse_3")},
         ))
-    context = dict(group_statistics=statistics(group), batch_statistics=statistics(batch),
-                   profiles=profiles, scenes=scenes, episodes=records,
-                   image_evidence=[{key: value for key, value in item.items() if key != "path"}
-                                   for item in image_evidence])
-    for counts in (context["group_statistics"], context["batch_statistics"]):
-        del counts["depth_adjustment_statistics"], counts["grasp_region_statistics"]
-    return _round_numbers(context)
+    historical = [{key: prior[key] for key in (
+        "knowledge_id", "revision", "status", *PRIOR_SCHEMA["properties"]) if key in prior}
+        for prior in historical_priors if prior["status"] in ("active", "pending_review")]
+    return _round_numbers(dict(
+        expected_scene_count=expected_scene_count, scene_ids=[record["scene_id"] for record in records],
+        dataset_statistics=statistics_result, profiles=list(profiles.values()), episodes=records,
+        historical_priors=[prior for prior in historical if prior["status"] == "active"],
+        pending_review_priors=[prior for prior in historical if prior["status"] == "pending_review"],
+        image_evidence=image_evidence,
+        measurement_semantics=dict(
+            planning="候选中心、安装位姿、预抓位姿及方向均为规划信息，不是实测接触。",
+            shaping_scores=["wrap", "stability", "force", "orientation", "distance"],
+            force="strike_force_n、mean_force、peak_force 为 N；strike_impulse 和 impact_impulse 为 N·s。",
+            drift="现有 translation_drift_m / rotation_drift_rad 是挥击前快照，不是逐次敲击期间的漂移轨迹。",
+            units="平移 m，旋转轴角 rad，四元数 xyzw；工具坐标 +X 沿握持段指向自由端，+Z 为任务载荷方向。")))
+
+
+def _read_knowledge(path):
+    priors = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    for prior in priors:
+        content = {key: prior[key] for key in PRIOR_SCHEMA["properties"] if key in prior}
+        digest = sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+        prior.setdefault("knowledge_id", "K_" + digest)
+        prior.setdefault("revision", 1)
+        prior.setdefault("status", "active")
+    return priors
+
+
+def reconcile_knowledge(priors, result, response_id):
+    """VLM 提供语义决策；Python 分配 ID、推进版本并保留全部变更。"""
+    proposals = {item["proposal_id"]: item for item in result["priors"]}
+    by_id = {prior["knowledge_id"]: prior for prior in priors}
+    history, conflicts = [], []
+    for action in result["knowledge_actions"]:
+        decision = action["decision"]
+        targets = [by_id[key] for key in action["target_knowledge_ids"]]
+        before = [dict(prior) for prior in targets]
+        updated = []
+        if decision != "retain":
+            proposal = action["updated_prior"] or proposals[action["proposal_id"]]
+            content = {key: proposal[key] for key in PRIOR_SCHEMA["properties"]}
+            if decision == "update":
+                prior = targets[0]
+                prior.update(content, revision=prior["revision"] + 1, status="active")
+                updated.append(dict(prior))
+            else:
+                prior = dict(content, knowledge_id="K_" + uuid4().hex[:16], revision=1,
+                             status="pending_review" if decision == "conflict" else "active")
+                priors.append(prior)
+                by_id[prior["knowledge_id"]] = prior
+                updated.append(dict(prior))
+                if decision in ("merge", "supersede"):
+                    for target in targets:
+                        target.update(revision=target["revision"] + 1,
+                                      status="merged" if decision == "merge" else "superseded",
+                                      replaced_by=prior["knowledge_id"])
+                        updated.append(dict(target))
+                if decision == "conflict":
+                    conflicts.append(dict(proposal_id=action["proposal_id"],
+                        target_knowledge_ids=action["target_knowledge_ids"],
+                        pending_knowledge_id=prior["knowledge_id"], rationale=action["rationale"],
+                        response_id=response_id))
+        history.append(dict(operation=decision, proposal_id=action["proposal_id"],
+                            target_knowledge_ids=action["target_knowledge_ids"], rationale=action["rationale"],
+                            previous_priors=before, updated_priors=updated, response_id=response_id))
+    return priors, history, conflicts
 
 
 def extract(input_dir, config_file):
@@ -105,52 +171,45 @@ def extract(input_dir, config_file):
     episodes = read_episodes(input_dir / "episodes.jsonl")
     for episode in episodes:
         episode["features"] = extract_features(episode, episode["tool"]["profile"])
-    groups = []
-    for group in group_episodes(episodes):
-        scenes = list(dict.fromkeys(
-            (episode["source"]["data_file"], episode["scene"]["scene_id"])
-            for episode in representative_episodes(group, len(group))))[:4]
-        groups.append([episode for episode in group
-                       if (episode["source"]["data_file"], episode["scene"]["scene_id"]) in scenes])
-    episodes = [episode for group in groups for episode in group]
-    manifest_path = input_dir / "knowledge_manifest.json"
-    analyzed = set(json.loads(manifest_path.read_text())["analyzed_episode_ids"]) if manifest_path.exists() else set()
+    statistics_result = statistics(episodes)
     prior_file = input_dir / "prior_knowledge.jsonl"
-    prompt = (ROOT / config["prompt"]).read_text()
-    with prior_file.open("a") as stream:
-        for group_index, group in enumerate(groups):
-            pending = [episode for episode in group if episode["episode_id"] not in analyzed]
-            if not pending:
-                continue
-            historical = [episode for episode in group if episode["episode_id"] in analyzed]
-            history_count = min(len(historical), config["batch_size"] // 2)
-            history = representative_episodes(historical, history_count) if history_count else []
-            ordered = representative_episodes(pending, len(pending))
-            batch_size = config["batch_size"] - len(history)
-            for first in range(0, len(ordered), batch_size):
-                batch = history + ordered[first:first + batch_size]
-                images, image_evidence = visual_inputs(batch, input_dir, config["max_images"])
-                context = _extraction_context(group, batch, image_evidence)
-                result, _ = design(config, prompt, context, images,
-                    schema=extraction_schema(), name="tool_grasp_priors")
-                for prior in result["priors"]:
-                    stream.write(json.dumps(prior, ensure_ascii=False) + "\n")
-                stream.flush()
-                analyzed.update(episode["episode_id"] for episode in batch)
-                print(f"Extracted group={group_index}, episodes={len(batch)}, priors={len(result['priors'])}", flush=True)
-    priors = [json.loads(line) for line in prior_file.read_text().splitlines()]
+    historical_priors = _read_knowledge(prior_file)
+    images, image_evidence = build_scene_montages(episodes, input_dir, config)
+    context = _extraction_context(episodes, statistics_result, historical_priors, image_evidence,
+                                  config["expected_scene_count"])
+    prompt = (ROOT / config["prompt"]).read_text() + "\n\n" + (ROOT / config["reconcile_prompt"]).read_text()
+    scene_ids = [episode["scene"]["scene_id"] for episode in episodes]
+    result, response_id = design(config, prompt, context, images,
+        schema=extraction_schema(scene_ids, config["prior_max_items"], config["expected_scene_count"]),
+        name="tool_grasp_priors_full_dataset")
+    by_scene = {item["scene_id"]: item for item in result["placement_assessments"]}
+    assessments = [by_scene[scene_id] for scene_id in scene_ids]
+    statistics_result["placement_associations"] = placement_statistics(episodes, assessments)
+    priors, history, conflicts = reconcile_knowledge(historical_priors, result, response_id)
+    conflict_file = input_dir / "knowledge_conflicts.jsonl"
+    previous_conflicts = [json.loads(line) for line in conflict_file.read_text().splitlines()] if conflict_file.exists() else []
+    pending_ids = {prior["knowledge_id"] for prior in priors if prior["status"] == "pending_review"}
+    conflicts = [item for item in previous_conflicts + conflicts if item["pending_knowledge_id"] in pending_ids]
+    for filename, records, mode in (
+        ("placement_assessments.jsonl", assessments, "w"), ("prior_knowledge.jsonl", priors, "w"),
+        ("knowledge_history.jsonl", history, "a"), ("knowledge_conflicts.jsonl", conflicts, "w")):
+        with (input_dir / filename).open(mode) as stream:
+            for record in records:
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    (input_dir / "analysis_report.json").write_text(json.dumps(
+        statistics_result, ensure_ascii=False, indent=2) + "\n")
     manifest = dict(
         schema_version=PRIOR_SCHEMA_VERSION, source_dataset=str((input_dir / "episodes.jsonl").resolve()),
         source_checkpoint=sorted({episode["source"]["checkpoint"] for episode in episodes}),
-        tool_ids=sorted({episode["tool"]["tool_id"] for episode in episodes}),
-        tool_families=sorted({episode["tool"]["tool_family"] for episode in episodes}),
-        task_families=sorted({episode["source"]["task_family"] for episode in episodes}),
-        episode_count=len(episodes), prior_count=len(priors),
-        unique_tool_count=len({episode["tool"]["tool_id"] for episode in episodes}),
-        validation_status=validation_status(episodes), analyzed_episode_ids=sorted(analyzed),
+        episode_count=len(episodes), expected_scene_count=config["expected_scene_count"],
+        scene_ids=scene_ids, unique_scene_count=statistics_result["unique_scene_count"],
+        unique_tool_count=statistics_result["unique_tool_count"], montage_count=len(images),
+        prior_count=len(priors), active_prior_count=sum(prior["status"] == "active" for prior in priors),
+        pending_review_count=sum(prior["status"] == "pending_review" for prior in priors),
+        logical_vlm_requests=1, response_id=response_id,
     )
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-    print(f"Knowledge: {prior_file}")
+    (input_dir / "knowledge_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    print(f"Analyzed {len(episodes)} scenes in one request; knowledge: {prior_file}", flush=True)
 
 
 def main():
