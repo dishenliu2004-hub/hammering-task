@@ -77,6 +77,8 @@ class _TrainingVecEnv(RslRlVecEnvWrapper):
         post_reset = self.alg.transition.observations.new_empty(size)
         rewards = torch.empty(size, device=self.device)
         metrics = {name: torch.empty_like(rewards) for name in self.cfg.metrics}
+        source_types = env.hammer.bank["source_type"]
+        placements = torch.empty_like(rewards, dtype=source_types.dtype)
         curriculum_logs = []
         sample_groups = [[] for _ in range(ROLLOUT_STEPS)]
         sample_groups[0].append(copy(self.alg.transition))
@@ -87,6 +89,7 @@ class _TrainingVecEnv(RslRlVecEnvWrapper):
             ids, reward, scores = env.advance()
             rows = slots[ids]
             rewards[rows] = reward
+            placements[rows] = source_types[env.hammer.scene_id[ids]]
             for name, value in scores.items():
                 metrics[name][rows] = value
             completed += len(ids)
@@ -115,9 +118,27 @@ class _TrainingVecEnv(RslRlVecEnvWrapper):
             restore_start(env, idle, env.hammer.candidate_id[idle])
             env.sim.forward()
 
+        hits = metrics["hit_count"]
+        rates = {"lift_success": metrics["lift_success"], "valid_strike": metrics["valid_strike"],
+                 "two_hit_success": (hits >= 2).float(), "three_hit_completion": (hits == 3).float()}
+        # runner 会再次平均各批日志，因此每批共用这些整轮汇总值。
+        iteration_metrics = {
+            "Episode_Metrics/mean_force": mean_strike_force(metrics),
+            "Episode_Metrics/two_hit_success": rates["two_hit_success"].mean(),
+            "Episode_Metrics/three_hit_completion": rates["three_hit_completion"].mean(),
+        }
+        force_fields = ("hit_count", "strike_force_1", "strike_force_2", "strike_force_3")
+        for source_type in range(5):
+            selected = placements == source_type
+            prefix = f"Episode_Metrics/source_type_{source_type}"
+            iteration_metrics.update({f"{prefix}/{name}": values[selected].mean()
+                                      for name, values in rates.items()})
+            iteration_metrics[f"{prefix}/mean_force"] = mean_strike_force(
+                {name: metrics[name][selected] for name in force_fields})
+            iteration_metrics[f"Curriculum/scene_sgs/source_type_{source_type}_probability"] = (
+                env.hammer.sampling_weights[source_types == source_type].sum())
+
         ready = []
-        # runner 会再次平均各批日志；每批写入同一个整轮成功敲击平均力。
-        mean_force = mean_strike_force(metrics)
         done = torch.ones(n, dtype=torch.long, device=self.device)
         for batch, group in enumerate(sample_groups):
             rows = slice(batch * n, (batch + 1) * n)
@@ -131,7 +152,7 @@ class _TrainingVecEnv(RslRlVecEnvWrapper):
                         zip(*(t.distribution_params for t in group)))
             log = curriculum_logs[batch]
             log.update({f"Episode_Metrics/{name}": value[rows].mean() for name, value in metrics.items()})
-            log["Episode_Metrics/mean_force"] = mean_force
+            log.update(iteration_metrics)
             for name, term in self.cfg.rewards.items():
                 log[f"Episode_Reward/{name}"] = log[f"Episode_Metrics/{name}"] * term.weight
             log["Episode_Termination/attempt_complete"] = n

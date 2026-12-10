@@ -84,4 +84,4 @@ python -m vlm_reward.reward_designer \
 | `ppo_vN/run_config.json`、`ppo_vN/model_<iteration>.pt` | 保存本阶段配置与训练权重。训练入口的 `checkpoint:` 行给出交接用的最终权重。 |
 | `feedback_vN/metrics.npz`、`feedback_vN/frames/index.json` 与关键帧 | 保存本阶段完整反馈评估及闭合、抬升、挥击前、挥击结束的代表性图像。 |
 
-PPO 使用 reset bank 的 `train` 划分，闭环评估使用同一 bank 的 `eval` 划分。因为 `eval` 参与奖励修正，最终独立测试使用 `hammer_rl.prepare --test-set` 生成的另一份缓存。锤击实验可在不同锤柄尺寸和初态下分析完整成功率与各次敲击力度。清扫和单视角点云直接生成抓姿属于后续研究方向。 [场景准备](../hammer_rl/prepare.py) · [训练和评估指标](TRAINING_METRICS.md)
+PPO 使用 reset bank 的 `train` 划分，闭环评估使用同一 bank 的 `eval` 划分。因为 `eval` 参与奖励修正，最终独立测试使用 `generation.prepare --test-set` 生成的另一份缓存。锤击实验可在不同锤柄尺寸和初态下分析完整成功率与各次敲击力度。清扫和单视角点云直接生成抓姿属于后续研究方向。 [场景准备](../generation/prepare.py) · [训练和评估指标](TRAINING_METRICS.md)

@@ -5,6 +5,13 @@ N 下一场景，P 上一场景，空格暂停/继续，R 从缓存重新播放�
 cd /home/ubuntu20/CodeMujoco/hammering-task
 conda activate hammer
 MUJOCO_GL=glfw python -m visualization.hammer_reset_bank
+
+cd /home/ubuntu20/CodeMujoco/hammering-task
+conda activate hammer
+MUJOCO_GL=glfw python -m visualization.hammer_reset_bank \
+  --data-file weight/hammer_rl/reset_bank_v1_300.npz \
+  --scene-index 0 \
+  --wait-time 0
 """
 
 import argparse
@@ -15,9 +22,9 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
-from hammer_rl.prepare import STATE_FIELDS
+from generation.prepare import STATE_FIELDS, bank_simulation, restore_bank
 from generation.hammer_generate import sync_data
-from hammer_rl.check_reset_bank import bank_simulation, restore_bank, rotation_distance
+from hammer_rl.check_reset_bank import rotation_distance
 
 
 def main():
@@ -33,32 +40,18 @@ def main():
         parser.error("wait-time 必须是非负有限数")
 
     with np.load(args.data_file) as source:
-        bank = {name: source[name] for name in (*STATE_FIELDS, "handle_size",
-                "reference_pos", "reference_quat", "split", "hammer_head_extra_mass")}
+        bank = {name: source[name] for name in (*STATE_FIELDS, "split", "hammer_head_extra_mass")}
 
-    count = len(bank["reference_pos"])
+    count = len(bank["qpos"])
     if not 0 <= args.scene_index < count:
         parser.error(f"scene-index 必须在 0 到 {count - 1} 之间")
     simulation = bank_simulation(bank, np.array([args.scene_index]))
     model = simulation.mj_model
     data = mujoco.MjData(model)
-    hammer = model.body("hammer_Object")
-    handle = model.geom("hammer_handle").id
     initial_pos = np.zeros(3)
     initial_quat = np.zeros(4)
 
     def restore_scene(index):
-        radius, half_length = bank["handle_size"][index]
-        model.geom_size[handle, :2] = radius, half_length
-        model.geom_rbound[handle] = radius + half_length
-        model.geom_aabb[handle].reshape(2, 3)[1] = radius, radius, radius + half_length
-        hammer.pos[:] = bank["reference_pos"][index]
-        hammer.quat[:] = bank["reference_quat"][index]
-        mujoco.mj_setConst(model, data)
-        for name in STATE_FIELDS:
-            getattr(data, name)[:] = bank[name][index]
-        data.time = 0
-        mujoco.mj_forward(model, data)
         restore_bank(simulation, bank, np.array([index]))
         sync_data(simulation, data)
         initial_pos[:] = data.body("hammer_Object").xpos

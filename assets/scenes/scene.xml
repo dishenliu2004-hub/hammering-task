@@ -7,13 +7,15 @@
     <option integrator="implicitfast" />
 
     <asset>
-        <texture name="woodcube" type="cube" file="textures/woodb.png" />
-        <material name="tablecube" texture="woodcube" rgba="0.8 0.8 0.8 1" />
+        <texture name="woodcube" type="cube" file="textures/realistic/table_birch.png" />
+        <material name="tablecube" texture="woodcube" />
+        <texture name="table_leg_powdercoat" type="cube" file="textures/realistic/table_leg_powdercoat.png" />
+        <material name="table_leg" texture="table_leg_powdercoat" />
         <model name="cylinder" file="cylinder_sensor.xml" />
         <model name="support" file="L_support.xml" />
         <model name="camera" file="../camera/realsense_d435i/d435i.xml" />
         <model name="gripper" file="../grippers/omnipicker/ominipicker.xml" />
-        <model name="hammer" file="hammer.xml" />
+        <model name="hammer" file="../hammer/hammer.xml" />
     </asset>
 
     <worldbody>
@@ -25,19 +27,19 @@
                   type="box" material="tablecube" />
 
             <geom size="0.04 0.5" pos="0.4 0.4 -0.501"
-                  quat="0 1 0 0" type="cylinder"
+                  quat="0 1 0 0" type="cylinder" material="table_leg"
                   contype="0" conaffinity="0" />
 
             <geom size="0.04 0.5" pos="-0.4 0.4 -0.501"
-                  quat="0 1 0 0" type="cylinder"
+                  quat="0 1 0 0" type="cylinder" material="table_leg"
                   contype="0" conaffinity="0" />
 
             <geom size="0.04 0.5" pos="0.4 -0.4 -0.501"
-                  quat="0 1 0 0" type="cylinder"
+                  quat="0 1 0 0" type="cylinder" material="table_leg"
                   contype="0" conaffinity="0" />
 
             <geom size="0.04 0.5" pos="-0.4 -0.4 -0.501"
-                  quat="0 1 0 0" type="cylinder"
+                  quat="0 1 0 0" type="cylinder" material="table_leg"
                   contype="0" conaffinity="0" />
         </body>
 
@@ -87,7 +89,9 @@
                     prefix="gripper_" />
         </body>
 
-        <attach model="hammer" body="Object" prefix="hammer_" />
+        <frame pos="0.30 0.12 0.13336036" quat="0.5 0.5 -0.5 -0.5">
+            <attach model="hammer" body="Object" prefix="hammer_" />
+        </frame>
     </worldbody>
 
     <!-- ======= 将物体固定到桌子上 ======= -->

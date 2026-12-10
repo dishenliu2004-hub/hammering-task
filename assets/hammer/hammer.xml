@@ -1,0 +1,88 @@
+<mujoco model="tool_hammer_a03">
+  <default>
+    <!-- 将原始网格转到工具系，原点为可抓区中点，+X 朝柄尾，+Z 朝敲击面。 -->
+    <default class="hammer_mesh">
+      <geom type="mesh" pos="-0.01984 -0.01315713 -0.001061"
+            quat="0 0 0.707106781186548 0.707106781186548"/>
+      <default class="hammer_visual">
+        <geom contype="0" conaffinity="0" group="2"/>
+      </default>
+      <default class="hammer_collision">
+        <geom contype="1" conaffinity="1" group="3" mass="0"
+              friction="0.5 0.005 0.0001"/>
+        <default class="hammer_head_collision">
+          <geom condim="6" friction="0.3 0.005 0.0001"/>
+        </default>
+      </default>
+    </default>
+  </default>
+
+  <asset>
+    <texture name="hammer_albedo" type="2d"
+             file="simready_usd/Textures/t_tool_hammer_a03_alb.png"/>
+    <material name="hammer_material" texture="hammer_albedo"/>
+    <mesh name="hammer_handle" file="meshes/handle.obj"/>
+    <mesh name="hammer_head" file="meshes/head.obj"/>
+    <!-- 可抓区外壳：39 mm x 49 mm 椭圆截面。 -->
+    <mesh name="hammer_handle_shell" file="meshes/handle_shell.obj"/>
+    <mesh name="hammer_handle001" file="meshes/collision/handle001.obj"/>
+    <mesh name="hammer_handle002" file="meshes/collision/handle002.obj"/>
+    <mesh name="hammer_handle003" file="meshes/collision/handle003.obj"/>
+    <mesh name="hammer_handle004" file="meshes/collision/handle004.obj"/>
+    <mesh name="hammer_head001" file="meshes/collision/head001.obj"/>
+    <mesh name="hammer_head002" file="meshes/collision/head002.obj"/>
+    <mesh name="hammer_head003" file="meshes/collision/head003.obj"/>
+    <mesh name="hammer_head004" file="meshes/collision/head004.obj"/>
+    <mesh name="hammer_head005" file="meshes/collision/head005.obj"/>
+    <mesh name="hammer_head006" file="meshes/collision/head006.obj"/>
+    <mesh name="hammer_head007" file="meshes/collision/head007.obj"/>
+    <mesh name="hammer_head008" file="meshes/collision/head008.obj"/>
+    <mesh name="hammer_head009" file="meshes/collision/head009.obj"/>
+    <mesh name="hammer_head010" file="meshes/collision/head010.obj"/>
+    <mesh name="hammer_head011" file="meshes/collision/head011.obj"/>
+    <mesh name="hammer_head012" file="meshes/collision/head012.obj"/>
+    <mesh name="hammer_head013" file="meshes/collision/head013.obj"/>
+    <mesh name="hammer_head014" file="meshes/collision/head014.obj"/>
+  </asset>
+
+  <worldbody>
+    <body name="Object">
+      <freejoint name="hammer_free"/>
+      <inertial pos="-0.1034827 -0.000000127 0.0027360217"
+                quat="0 0 0.707106781186548 0.707106781186548"
+                mass="0.5670844"
+                diaginertia="0.00035758835 0.004693563 0.0049848026"/>
+      <geom name="handle_core_visual" class="hammer_visual"
+            mesh="hammer_handle" material="hammer_material"/>
+      <geom name="handle_visual" class="hammer_visual"
+            mesh="hammer_handle_shell" rgba="0.69 0.56 0.41 1"/>
+      <geom name="head_visual" class="hammer_visual"
+            mesh="hammer_head" material="hammer_material"/>
+      <site name="head_center" pos="-0.15350942 0 0.00306361" size="0.001" rgba="0 0 0 0"/>
+      <site name="strike_face_center" pos="-0.15658556 0 0.05112902" size="0.001" rgba="0 0 0 0"/>
+      <body name="handle_collision" childclass="hammer_collision">
+        <geom name="handle001" mesh="hammer_handle001"/>
+        <geom name="handle002" mesh="hammer_handle002"/>
+        <geom name="handle003" mesh="hammer_handle003"/>
+        <geom name="handle004" mesh="hammer_handle004"/>
+        <geom name="handle_shell" mesh="hammer_handle_shell"/>
+      </body>
+      <body name="head_collision" childclass="hammer_head_collision">
+        <geom name="head001" mesh="hammer_head001"/>
+        <geom name="head002" mesh="hammer_head002"/>
+        <geom name="head003" mesh="hammer_head003"/>
+        <geom name="head004" mesh="hammer_head004"/>
+        <geom name="head005" mesh="hammer_head005"/>
+        <geom name="head006" mesh="hammer_head006"/>
+        <geom name="head007" mesh="hammer_head007"/>
+        <geom name="head008" mesh="hammer_head008"/>
+        <geom name="head009" mesh="hammer_head009"/>
+        <geom name="head010" mesh="hammer_head010"/>
+        <geom name="head011" mesh="hammer_head011"/>
+        <geom name="head012" mesh="hammer_head012"/>
+        <geom name="head013" mesh="hammer_head013"/>
+        <geom name="head014" mesh="hammer_head014"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

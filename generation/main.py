@@ -29,7 +29,7 @@ from generation.hammer_generate import load_random_scene
 from hammer_rl.env_cfg import make_env_cfg
 from generation.actions import DT
 from generation.observations import sync_data
-from hammer_rl.prepare import (bank_arrays, capture_observation, capture_scene_state,
+from generation.prepare import (bank_arrays, capture_observation, capture_scene_state,
                                prepare_candidates)
 from visualization.anygrasp_grasp_visualization import show_grasps
 from visualization.camera_rgb_pointcloud import CameraRGBPointCloud

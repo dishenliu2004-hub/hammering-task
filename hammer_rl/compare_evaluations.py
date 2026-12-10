@@ -25,7 +25,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--anygrasp-extra-depth", type=float, default=0.03,
                         help="AnyGrasp 原始预测深度上的额外深入量（米），替换缓存中的 0.03 m")
-    parser.add_argument("--knowledge", type=Path, default=Path("weight/prior_dataset/test_002/prior_knowledge.jsonl"))
+    parser.add_argument("--knowledge", type=Path, default=Path("weight/prior_dataset/v1/prior_knowledge.jsonl"))
     parser.add_argument("--vlm-config", type=Path, default=Path("vlm_reward/configs/vlm.yaml"))
     parser.add_argument("--vlm-concurrency", type=int, default=4)
     args = parser.parse_args()

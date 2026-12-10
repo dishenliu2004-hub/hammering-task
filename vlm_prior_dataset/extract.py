@@ -61,6 +61,92 @@ def _round_numbers(value):
     return value
 
 
+def _value_key(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _flatten_fields(record, prefix=""):
+    fields = {}
+    for key, value in record.items():
+        path = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            fields.update(_flatten_fields(value, path))
+        else:
+            fields[path] = value
+    return fields
+
+
+def _compact_episodes(records):
+    """共享完整相同的列，逐场景保留各语义组的全部剩余数值。"""
+    records = [_flatten_fields(record) for record in records]
+    shared, same_as, columns, groups = {}, {}, {}, {}
+    for path in records[0]:
+        values = tuple(_value_key(record[path]) for record in records)
+        if len(set(values)) == 1:
+            shared[path] = records[0][path]
+        elif values in columns:
+            same_as[path] = columns[values]
+        else:
+            columns[values] = path
+            group, separator, _ = path.partition(".")
+            groups.setdefault(group if separator else "scene", []).append(path)
+    return dict(
+        fields={group: [path.split(".", 1)[-1] for path in paths] for group, paths in groups.items()},
+        shared=shared, same_as=same_as,
+        rows=[{group: [record[path] for path in paths] for group, paths in groups.items()}
+              for record in records])
+
+
+def _compact_statistics(statistics_result):
+    """共享指标名、表头和逐值相同的摘要，不改变统计结果。"""
+    feature_names, metric_names = list(statistics_result["features"]), list(statistics_result["metrics"])
+    feature_indices = {name: index for index, name in enumerate(feature_names)}
+    metric_indices = {name: index for index, name in enumerate(metric_names)}
+    summary_fields = list(max(statistics_result["metrics"].values(), key=len))
+    summaries, summary_indices = [], {}
+
+    def summary_ref(summary):
+        key = _value_key(summary)
+        if key not in summary_indices:
+            summary_indices[key] = len(summaries)
+            summaries.append([summary[field] for field in summary_fields if field in summary])
+        return summary_indices[key]
+
+    def outcome_refs(outcomes):
+        return [[metric_indices[name], summary_ref(summary)] for name, summary in outcomes.items()]
+
+    def table(fields, rows):
+        return dict(fields=fields.split(), rows=list(rows))
+
+    packed = dict(statistics_result)
+    packed.update(feature_names=feature_names, metric_names=metric_names,
+                  summary_fields=summary_fields, summaries=summaries,
+                  features=[summary_ref(summary) for summary in statistics_result["features"].values()],
+                  metrics=[summary_ref(summary) for summary in statistics_result["metrics"].values()])
+    packed["strike_performance_by_hit_count"] = table("hit_count n metrics", (
+        [count, item["n"], outcome_refs(item["metrics"])]
+        for count, item in statistics_result["strike_performance_by_hit_count"].items()))
+    packed["spearman"] = table("feature_index metric_index n rho p_value", (
+        [feature_indices[item["feature"]], metric_indices[item["metric"]],
+         item["n"], item["rho"], item["p_value"]] for item in statistics_result["spearman"]))
+    packed["outcome_feature_comparisons"] = table(
+        "feature_index metric_index positive_summary_id negative_summary_id cohens_d mean_difference_ci95", (
+            [feature_indices[feature], metric_indices[target], summary_ref(item["positive"]),
+             summary_ref(item["negative"]),
+             *[item[key] for key in ("cohens_d", "mean_difference_ci95") if key in item]]
+            for feature, targets in statistics_result["outcome_feature_comparisons"].items()
+            for target, item in targets.items()))
+    packed["feature_quantiles"] = table("feature_index lower upper upper_inclusive n outcomes", (
+        [feature_indices[feature], item["lower"], item["upper"], item["upper_inclusive"],
+         item["n"], outcome_refs(item["outcomes"])]
+        for feature, intervals in statistics_result["feature_quantiles"].items() for item in intervals))
+    packed["feature_interactions"] = table("feature_indices median_thresholds above_median n outcomes", (
+        [[feature_indices[feature] for feature in item["features"]], item["median_thresholds"],
+         item["above_median"], item["n"], outcome_refs(item["outcomes"])]
+        for item in statistics_result["feature_interactions"]))
+    return packed
+
+
 def _extraction_context(episodes, statistics_result, historical_priors, image_evidence, expected_scene_count):
     """仅精简请求副本；实例名称、模型映射和路径保留在本地。"""
     profiles, records = {}, []
@@ -99,7 +185,7 @@ def _extraction_context(episodes, statistics_result, historical_priors, image_ev
     historical = [{key: prior[key] for key in (
         "knowledge_id", "revision", "status", *PRIOR_SCHEMA["properties"]) if key in prior}
         for prior in historical_priors if prior["status"] in ("active", "pending_review")]
-    return _round_numbers(dict(
+    context = _round_numbers(dict(
         expected_scene_count=expected_scene_count, scene_ids=[record["scene_id"] for record in records],
         dataset_statistics=statistics_result, profiles=list(profiles.values()), episodes=records,
         historical_priors=[prior for prior in historical if prior["status"] == "active"],
@@ -111,6 +197,9 @@ def _extraction_context(episodes, statistics_result, historical_priors, image_ev
             force="strike_force_n、mean_force、peak_force 为 N；strike_impulse 和 impact_impulse 为 N·s。",
             drift="现有 translation_drift_m / rotation_drift_rad 是挥击前快照，不是逐次敲击期间的漂移轨迹。",
             units="平移 m，旋转轴角 rad，四元数 xyzw；工具坐标 +X 沿握持段指向自由端，+Z 为任务载荷方向。")))
+    context["episodes"] = _compact_episodes(context["episodes"])
+    context["dataset_statistics"] = _compact_statistics(context["dataset_statistics"])
+    return context
 
 
 def _read_knowledge(path):

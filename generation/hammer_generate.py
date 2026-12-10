@@ -9,9 +9,11 @@ import numpy as np
 import mujoco_warp
 import torch
 from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
+from scipy.optimize import brentq
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from generation.hammer_geometry import HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY, hammer_vertices
 from generation.hammer_inertia import add_head_mass
 
 
@@ -21,6 +23,16 @@ STABILITY_DURATION = 30.0
 STABILITY_INTERVAL = 0.02
 STABILITY_POSITION = 0.003
 STABILITY_ROTATION_DEG = 2.0
+PLACEMENT_GAP = 0.0005
+FLAT_STRIKE_FACE_DOWN = 5
+
+
+def hammer_scene_spec(scene_path, hammer_head_extra_mass):
+    spec = mujoco.MjSpec.from_file(str(scene_path))
+    add_head_mass(spec, hammer_head_extra_mass)
+    spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+    spec.option.noslip_iterations = 0
+    return spec
 
 
 def support_contacts(sim):
@@ -31,8 +43,8 @@ def support_contacts(sim):
     worlds = contact.worldid.numpy()[:count]
     active = (contact.efc_address.numpy()[:count] >= 0).any(axis=1)
     model = sim.mj_model
-    body = model.body("hammer_Object").id
-    hammer_geoms = np.flatnonzero(model.geom_bodyid == body)
+    hammer_bodies = [model.body(name).id for name in (HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY)]
+    hammer_geoms = np.flatnonzero(np.isin(model.geom_bodyid, hammer_bodies))
     support_geoms = [model.geom(f"support_L_support_{leg}_leg").id
                      for leg in ("short", "long")]
     match = ((np.isin(geoms[:, 0], hammer_geoms) & np.isin(geoms[:, 1], support_geoms))
@@ -103,152 +115,84 @@ def launch_viewer(model, data, simulation):
             time.sleep(max(0, 0.02 - (time.monotonic() - start)))
 
 
-def sample_legacy_placement(rng, scene, *, model=None, expanded=False):
-    """v1 接触公式；可按实际锤柄尺寸和底板可行域扩展采样。"""
-    while True:
-        # position 和 local_quat 均相对于 L 形支架坐标系；四元数采用 wxyz。
-        # 支架局部 Z 向上、X 沿底板长边、Y 沿宽度，顶部高度为 0.37 米。
-        local_quat = np.zeros(4)
-        radius, half_length = ((0.025, 0.05) if model is None
-                               else model.geom("hammer_handle").size[:2])
-        if scene == 0:
-            # 横躺：圆形敲击面朝下，沿底板长边随机偏转、平移。
-            # yaw 在正负 12 度内采样；绕锤柄轴翻转 180 度后绕支架局部 Z 轴偏转。
-            yaw = rng.uniform(-np.pi, np.pi) if expanded else rng.uniform(-np.pi / 15, np.pi / 15)
-            mujoco.mju_euler2Quat(local_quat, np.array([yaw, np.pi, 0.]), "zxy")
-            # 在底板上小范围平移；固定高度用于设置接近接触面的初始状态。
-            position = np.array([rng.uniform(0.29, 0.33), rng.uniform(-0.02, 0.02), 0.1605])
+def sample_placement(model, rng, placement):
+    """以支架坐标系返回锤子的初始位置和 wxyz 四元数。"""
+    floor = model.geom("support_L_support_short_leg")
+    wall = model.geom("support_L_support_long_leg")
+    floor_top = floor.pos[2] + floor.size[2]
+    wall_top = wall.pos[2] + wall.size[2]
+    handle, head = hammer_vertices(model)
 
-        elif scene == 1:
-            # 斜靠：锤头落在底板上，锤柄接触板面或顶部边缘。
-            # theta 为倾斜角，范围 30～90 度；s、c 简写其正弦和余弦。
-            theta = rng.uniform(np.pi / 6, np.pi / 2)
-            s, c = np.sin(theta), np.cos(theta)
-            # r 为实际锤柄半径加 0.0005 米接触间隙。
-            r = radius + 0.0005
-            # 0.1405 是由底板高度和锤头半径确定的基准高度；
-            # 0.24*sin(theta) 补偿锤头相对锤体原点的高度差。
-            z = 0.1405 + 0.24 * s
-            # h 表示锤柄端部圆弧中心相对支架顶部的高度差。
-            # t 是辅助轴向距离，与实际锤柄圆柱段半长比较以区分接触形态。
-            h = z + half_length * s - 0.37
-            t = (r * c + 0.37 - z) / s
-            if h <= 0:
-                # 端部圆弧中心未高于顶部，按与竖直板内侧接触计算横向位置。
-                x = 0.02 + half_length * c + r
-            elif t > half_length:
-                # 端部圆弧靠在顶部边缘，用圆的几何关系求水平间距。
-                x = 0.02 + half_length * c + np.sqrt(r * r - h * h)
-            else:
-                # 接触位置涉及倾斜柄身，按柄身与顶部边缘相切求位置。
-                x = 0.02 + (r + c * (0.37 - z)) / s
-            # Y 方向随机移动；yzx 指定欧拉角序列，结果存入 wxyz 四元数。
-            position = np.array([x, rng.uniform(-0.05, 0.05), z])
-            mujoco.mju_euler2Quat(local_quat, np.array([theta, np.pi, np.pi / 2]), "yzx")
+    if placement == 2:
+        # 锤尾落在底板，锤头最低接触区落在挡板顶面。
+        def top_rotation(angle):
+            return Rotation.from_euler("ZY", [180, 180 - angle], degrees=True)
 
-        elif scene == 2:
-            # 斜靠：锤柄落在底板上，锤头接触板面或顶部边缘。
-            # 上限限制锤头相对顶部的高度差不超过接触半径，保证圆弧公式有效。
-            theta_max = np.arcsin((0.27 - radius) / (0.24 + half_length))
-            # 实际模型取 v1 的顶部支撑解：底板托住锤柄，挡板顶面托住锤头。
-            # 板面侧靠的连续角度存在慢滑，不能作为 30 秒稳态缓存。
-            theta = rng.uniform(np.pi / 6, theta_max) if model is None else theta_max
-            s, c = np.sin(theta), np.cos(theta)
-            # r 为锤头半径 0.020 米加 0.0005 米接触间隙。
-            r = 0.0205
-            # 按锤柄落在底板上的几何关系设置锤体原点高度。
-            z = 0.12 + radius + 0.0005 + half_length * s
-            # 锤头中心相对顶部的高度差；未超过顶部时靠板面，否则靠顶部边缘。
-            h = z + 0.24 * s - 0.37
-            x = (0.02 + 0.24 * c + (r if h <= 0 else np.sqrt(r * r - h * h))
-                 if model is None else model.geom("support_L_support_long_leg").pos[0] + 0.24 * c)
-            position = np.array([x, rng.uniform(-0.05, 0.05), z])
-            mujoco.mju_euler2Quat(local_quat, np.array([theta, 0., np.pi / 2]), "yzx")
+        def height_difference(angle):
+            rotation = top_rotation(angle)
+            return (rotation.apply(head)[:, 2].min() - rotation.apply(handle)[:, 2].min()
+                    - (wall_top - floor_top))
 
-        else:
-            # 倒立：锤柄朝上，锤头削出的 2cm×6cm 平面朝下并接触底板。
-            mujoco.mju_axisAngle2Quat(local_quat, np.array([0., 1., 0.]), -np.pi / 2)
-            # 底板顶面为0.12m；锤头削平面距锤体原点0.25722345m，留0.5mm间隙。
-            position = np.array([rng.uniform(0.29, 0.33), rng.uniform(-0.02, 0.02),
-                                 0.12 + 0.25722345 + 0.0005])
-            if expanded:
-                yaw_quat = np.zeros(4)
-                mujoco.mju_axisAngle2Quat(yaw_quat, np.array([0., 0., 1.]), rng.uniform(-np.pi, np.pi))
-                mujoco.mju_mulQuat(local_quat, yaw_quat, local_quat.copy())
+        rotation = top_rotation(brentq(height_difference, 30, 89))
+    elif placement == 1:
+        rotation = Rotation.from_euler("YZ", [rng.uniform(52, 60), 180], degrees=True)
+    elif placement == 3:
+        # +X 向上，锤头背部承重，随后绕支架 Z 轴改变朝向。
+        upright = Rotation.from_matrix([[0, 1, 0], [0, 0, 1], [1, 0, 0]])
+        rotation = Rotation.from_euler("z", rng.uniform(-180, 180), degrees=True) * upright
+    elif placement == 4:
+        # 相反宽侧朝下时，锤头在底板侧边由较平的一侧支撑。
+        rotation = Rotation.from_euler("ZX", [180 + rng.uniform(27, 29), -90], degrees=True)
+    else:
+        roll = 180 if placement == FLAT_STRIKE_FACE_DOWN else 90
+        rotation = Rotation.from_euler("ZX", [rng.uniform(-12, 12), roll], degrees=True)
 
-        if expanded:
-            # 沿用原连续分支的 capsule/mesh 投影，求底板内的可行平移区间。
-            rotation = Rotation.from_quat(local_quat[[1, 2, 3, 0]])
-            lower, upper = np.full(3, np.inf), np.full(3, -np.inf)
-            for name in ("hammer_handle", "hammer_neck", "hammer_head"):
-                geom = model.geom(name)
-                geom_rotation = Rotation.from_quat(geom.quat[[1, 2, 3, 0]])
-                if geom.type[0] == mujoco.mjtGeom.mjGEOM_CAPSULE:
-                    endpoints = geom.pos + geom_rotation.apply(
-                        np.array([[0., 0., -geom.size[1]], [0., 0., geom.size[1]]]))
-                    points = rotation.apply(endpoints)
-                    geom_lower, geom_upper = points.min(axis=0) - geom.size[0], points.max(axis=0) + geom.size[0]
-                else:
-                    mesh = geom.dataid[0]
-                    start, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
-                    points = rotation.apply(geom.pos + geom_rotation.apply(model.mesh_vert[start:start + count]))
-                    geom_lower, geom_upper = points.min(axis=0), points.max(axis=0)
-                lower, upper = np.minimum(lower, geom_lower), np.maximum(upper, geom_upper)
-            floor = model.geom("support_L_support_short_leg")
-            minimum = np.maximum([0.12, -0.10], floor.pos[:2] - floor.size[:2] - lower[:2])
-            maximum = np.minimum([0.42, 0.10], floor.pos[:2] + floor.size[:2] - upper[:2])
-            if scene == 2:
-                position[1] = rng.uniform(minimum[1], maximum[1])
-            elif np.all(minimum <= maximum):
-                position[:2] = rng.uniform(minimum, maximum)
-            else:
-                continue
+    handle = rotation.apply(handle)
+    head = rotation.apply(head)
+    bottom = min(handle[:, 2].min(), head[:, 2].min())
+    z = floor_top - bottom + PLACEMENT_GAP
 
-        return position, local_quat
+    if placement == 1:
+        x = wall.pos[0] + wall.size[0] - handle[:, 0].min() + PLACEMENT_GAP
+        y = wall.pos[1] + rng.uniform(-0.05, 0.05)
+    elif placement == 2:
+        contact = head[head[:, 2] < head[:, 2].min() + 0.0001]
+        x = wall.pos[0] - contact[:, 0].mean()
+        y = wall.pos[1] + rng.uniform(-0.05, 0.05)
+    elif placement == 4:
+        x = floor.pos[0] + rng.uniform(-0.04, 0)
+        y = floor.pos[1] - floor.size[1] - handle[:, 1].min() - rng.uniform(0.065, 0.067)
+    else:
+        x_offset = rng.uniform(-0.02, 0.02) if placement == 3 else rng.uniform(0, 0.04)
+        x = floor.pos[0] + x_offset
+        y = floor.pos[1] + rng.uniform(-0.02, 0.02)
+
+    return np.array([x, y, z]), rotation.as_quat(scalar_first=True)
+
+
+def settle_placement(model, data, rng, placement):
+    mujoco.mj_resetData(model, data)
+    mujoco.mj_forward(model, data)
+    position, quaternion = sample_placement(model, rng, placement)
+    support = data.body("support_L_support")
+    qpos = data.joint("hammer_hammer_free").qpos
+    qpos[:3] = support.xpos + support.xmat.reshape(3, 3) @ position
+    mujoco.mju_mulQuat(qpos[3:], support.xquat, quaternion)
+    mujoco.mj_forward(model, data)
+
+    simulation = create_simulation(model, data)
+    for _ in range(round(2.0 / model.opt.timestep)):
+        simulation.step()
+    simulation.data.time[0] = 0
+    sync_data(simulation, data)
+    return simulation
 
 
 def load_random_scene(hammer_head_extra_mass=0.0):
-    # 加载总场景及其挂接的夹爪、相机、支架、圆柱和锤子模型。
-    spec = mujoco.MjSpec.from_file(str(SCENE))
-    add_head_mass(spec, hammer_head_extra_mass)
-    model = spec.compile()
-
-    # 使用椭圆摩擦锥；MuJoCo Warp 不支持 noslip 求解器。
-    # 锤头 condim=6：接触可提供法向力、切向摩擦及扭转/滚动摩擦。
-    model.opt.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
-    model.geom("hammer_head").condim[0] = 6
-
-    # model 保存结构和参数；data 保存每一步的位置、速度、接触等动态状态。
-    # mj_forward 根据当前状态计算世界位姿等派生量，不推进仿真时间。
+    model = hammer_scene_spec(SCENE, hammer_head_extra_mass).compile()
     data = mujoco.MjData(model)
-    mujoco.mj_forward(model, data)
-
-    # 创建随机数生成器，不指定种子，所以每次调用可能得到不同的摆放。
     rng = np.random.default_rng()
-    position, local_quat = sample_legacy_placement(rng, rng.integers(4))
-
-    # 获取支架当前世界位姿；名称带有总场景 attach 设置的 support_ 前缀。
-    support = data.body("support_L_support")
-    # 此处修改 model 中锤子的初始参考位姿，用于场景初始化。
-    # 仿真运行后读取实际锤子位姿应使用 data.body("hammer_Object")。
-    hammer = model.body("hammer_Object")
-    # 世界位置 = 支架世界位置 + 支架旋转矩阵 × 支架局部位置。
-    hammer.pos[:] = support.xpos + support.xmat.reshape(3, 3) @ position
-    # 世界姿态 = 支架世界姿态 × 锤子相对支架的局部姿态。
-    mujoco.mju_mulQuat(hammer.quat, support.xquat, local_quat)
-    # 初始参考位姿变更后，重新计算模型常量和当前状态的派生量。
-    mujoco.mj_setConst(model, data)
-    mujoco.mj_forward(model, data)
-
-    # 显示前完成两秒物理稳定；之后保持正常动力学。
-    # 这一步让重力和接触求解器把锤子稳定在支架上，不进行抓取。
-    simulation = create_simulation(model, data)
-    for _ in range(round(2 / model.opt.timestep)):
-        simulation.step()
-    # 只将计时归零，保留稳定后的物体位置、速度及其他状态。
-    simulation.data.time[0] = 0
-    sync_data(simulation, data)
-    # 调用方用同一份 model/data 继续感知、抓取和敲击。
+    simulation = settle_placement(model, data, rng, rng.integers(4))
     return model, data, simulation
 
 

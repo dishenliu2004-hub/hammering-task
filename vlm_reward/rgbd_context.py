@@ -26,13 +26,15 @@ def hand_image_inputs(path):
     return images
 
 
-def reward_reference_inputs(hand_image):
+def reward_reference_inputs(hand_image, contactpose=()):
     data = Path(__file__).resolve().parents[1] / "data"
     hand = hand_image_inputs(hand_image)
+    contactpose = list(contactpose)
     gripper = hand_image_inputs(data / "gripper_picture")
     hit_process = hand_image_inputs(data / "hit_process")
-    counts = dict(hand=len(hand), gripper=len(gripper), hit_process=len(hit_process))
-    return counts, hand + gripper + hit_process
+    counts = dict(hand=len(hand), contactpose=len(contactpose),
+                  gripper=len(gripper), hit_process=len(hit_process))
+    return counts, hand + contactpose + gripper + hit_process
 
 
 def rgbd_inputs(scene, directory, depth_range_m):

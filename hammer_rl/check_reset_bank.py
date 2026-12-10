@@ -17,7 +17,7 @@ from scipy.spatial.transform import Rotation
 
 from generation.hammer_generate import (support_contacts, STABILITY_DURATION, STABILITY_INTERVAL,
     STABILITY_POSITION, STABILITY_ROTATION_DEG)
-from hammer_rl.prepare import SCENE, STATE_FIELDS, MODEL_FIELDS, restore_bank, bank_simulation
+from generation.prepare import SCENE, STATE_FIELDS, bank_simulation
 
 
 DEFAULT_BANK = Path(__file__).resolve().parents[1] / "weight/hammer_rl/reset_bank_ab_256.npz"
@@ -156,8 +156,7 @@ def main():
         parser.error("duration 须 >=0.5，sample-interval 须在 (0, 0.5] 内")
     digest = hashlib.sha256(args.data_file.read_bytes()).hexdigest()
     with np.load(args.data_file) as source:
-        bank = {k: source[k] for k in (*STATE_FIELDS, "handle_size", "reference_pos",
-                "reference_quat", "hammer_pos", "hammer_quat", "split", "source_type",
+        bank = {k: source[k] for k in (*STATE_FIELDS, "hammer_pos", "hammer_quat", "split", "source_type",
                 "hammer_head_extra_mass")}
     indices = np.arange(len(bank["split"])) if args.scene_ids is None else np.array(args.scene_ids)
     if len(indices) == 0 or np.any(indices < 0) or np.any(indices >= len(bank["split"])):

@@ -1,0 +1,7 @@
+CC0 1.0 — ambientCG
+table_birch.png: https://ambientcg.com/view?id=Wood090A
+table_leg_powdercoat.png: https://ambientcg.com/view?id=Metal029
+support_blue_steel.png: https://ambientcg.com/view?id=PaintedMetal002
+sensor_brushed_steel.png: https://ambientcg.com/view?id=Metal010
+sensor_circular_machined.png: https://ambientcg.com/view?id=Metal051A
+License: https://docs.ambientcg.com/license/

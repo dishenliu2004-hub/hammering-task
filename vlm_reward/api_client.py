@@ -8,14 +8,14 @@ import time
 from openai import OpenAI
 
 
-def design(config, prompt, context, images, *, schema, name, diagnostic_path=None):
+def design(config, prompt, context, images, *, schema, name, diagnostic_path=None, validate=None):
     with OpenAI(max_retries=0) as client:
         for attempt in range(1, 4):
             response = client.responses.create(
                 model=config["model"],
                 max_output_tokens=config["max_output_tokens"],
                 input=[dict(role="system", content=prompt), dict(role="user", content=[
-                    dict(type="input_text", text=json.dumps(context, ensure_ascii=False)), *images])],
+                    dict(type="input_text", text=json.dumps(context, ensure_ascii=False, separators=(",", ":"))), *images])],
                 text={"format": {
                     "type": "json_schema",
                     "name": name,
@@ -35,8 +35,10 @@ def design(config, prompt, context, images, *, schema, name, diagnostic_path=Non
                 result = json.loads(response.output_text)
                 if not isinstance(result, dict):
                     raise ValueError("响应 JSON 必须是对象")
+                if validate is not None:
+                    validate(result)
                 return result, response.id
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError, SyntaxError) as exc:
                 message = (f"VLM 响应无法用作 JSON: model={config['model']}, id={response.id}, "
                            f"status={status}, incomplete_details={details}, "
                            f"usage={raw.get('usage')}, output_text={(response.output_text or '')[:200]!r}")

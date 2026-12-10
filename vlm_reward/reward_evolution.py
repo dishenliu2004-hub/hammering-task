@@ -1,4 +1,4 @@
-"""用一次 VLM 请求评价当前策略并修正奖励，沿最佳 checkpoint 续训。"""
+"""用一次 VLM 请求评估当前与历史版本的训练效果，自主决定是否修改奖励并沿最佳 checkpoint 续训。"""
 
 import argparse
 import json
@@ -11,9 +11,11 @@ import yaml
 from PIL import Image
 
 from generation.measurements import mean_strike_force
+from mapping.export_mapping import build_mapping_inputs
+from visualization.keypoint_preview import contactpose_images
 
 from .api_client import design
-from .program import MATH
+from .program import MATH, RewardProgram
 from .reward_schema import PROGRAM_VERSION, reflection_schema
 from .rgbd_context import image_input, reward_reference_inputs
 from .signals import SIGNALS
@@ -21,6 +23,15 @@ from .suspended_grasp import render_grasps
 
 ROOT = Path(__file__).resolve().parent
 TASK_METRICS = ("task_success", "mean_force")
+SUMMARY_METRICS = (*TASK_METRICS, "hit_count", "lift_height", "drop", "reward")
+AUXILIARY_KEYS = ("coordinates", "handle_size_m", "task_context", "gripper")
+
+
+def _validate_reflection(result):
+    if result["update_reward"]:
+        if result["mapping_prior"]["u_sigma_RL"] <= 0:
+            raise ValueError("u_sigma_RL 必须为正数")
+        RewardProgram(result, "cpu")
 
 
 def frame_image_inputs(directory, index):
@@ -61,7 +72,8 @@ def train(args):
     return checkpoint.with_name("model_best.pt")
 
 
-def reflect(config, mapping, recipe, feedback_dir, recipe_id, *, data_file, version, history):
+def reflect(config, auxiliary_info, contact_images, recipe, feedback_dir, recipe_id, *,
+            data_file, version, history):
     frames = feedback_dir / "frames"
     index = json.loads((frames / "index.json").read_text())
     bionic_frames = feedback_dir / "bionic_frames"
@@ -69,28 +81,45 @@ def reflect(config, mapping, recipe, feedback_dir, recipe_id, *, data_file, vers
         task = feedback_context(metrics, index)
         bionic_index = render_grasps(bank, metrics, bionic_frames)
     task_metrics = {name: task["metrics_summary"][name]["mean"] for name in TASK_METRICS}
-    bionic = dict(mapping_latent=mapping, mapping_prior=recipe["mapping_prior"], frame_index=bionic_index)
+    bionic = dict(grasp_guidance=recipe.get("grasp_guidance"),
+                  mapping_prior=recipe["mapping_prior"], frame_index=bionic_index)
     generation = recipe["generation"]
-    reference_counts, images = reward_reference_inputs(generation["hand_image"])
+    reference_counts, images = reward_reference_inputs(generation["hand_image"], contact_images)
     images.extend(frame_image_inputs(bionic_frames, bionic_index))
     images.extend(frame_image_inputs(frames, index))
-    current_program = {k: recipe[k] for k in ("operators", "metrics", "reward", "rationale") if k in recipe}
+    recipe_fields = ("operators", "metrics", "reward", "mapping_prior", "rationale")
+    current_program = {k: recipe[k] for k in ("recipe_id", "grasp_guidance", *recipe_fields) if k in recipe}
     context = dict(task_id=recipe["task_id"], description=generation["description"],
-                   signals=SIGNALS, math_functions=sorted(MATH),
+                   signals=SIGNALS, math_functions=sorted(MATH), auxiliary_info=auxiliary_info,
                    current_recipe=current_program, bionic=bionic, task=task, reference_image_counts=reference_counts,
                    evaluation=dict(task_metrics=task_metrics, history=history.copy()))
     prompt = (ROOT / "prompts/gripper_characteristics.md").read_text(encoding="utf-8")
-    prompt += "\n\n" + (ROOT / config["reflection_prompt"]).read_text()
+    prompt += "\n\n" + (ROOT / config["reflection_prompt"]).read_text(encoding="utf-8")
     prompt += "\n\n" + (ROOT / "prompts/reward_program.md").read_text(encoding="utf-8")
-    result, response_id = design(config, prompt, context,
-                                 images, schema=reflection_schema(), name="reward_reflection")
-    current = dict(version=version, task_metrics=task_metrics, **result.pop("evaluation"),
-                   model=config["model"], response_id=response_id)
+    result, response_id = design(config, prompt, context, images,
+                                 schema=reflection_schema(), name="reward_reflection",
+                                 validate=_validate_reflection)
+    eval_text = result.pop("evaluation")
+    update_reward = result.pop("update_reward")
+    current = dict(
+        version=version,
+        recipe_id=recipe["recipe_id"],
+        recipe={k: recipe[k] for k in recipe_fields if k in recipe},
+        task_metrics=task_metrics,
+        metrics_summary={k: task["metrics_summary"][k] for k in SUMMARY_METRICS if k in task["metrics_summary"]},
+        **eval_text,
+        update_reward=update_reward,
+        rationale=result["rationale"],
+        model=config["model"],
+        response_id=response_id,
+    )
     history.append(current)
     evaluation = dict(current, history=history.copy())
     (feedback_dir / "evaluation.json").write_text(
         json.dumps(evaluation, ensure_ascii=False, indent=2) + "\n")
-    metadata = {k: recipe[k] for k in ("task_id", "mapping_ref", "profile_id")}
+    if not update_reward:
+        return recipe, evaluation
+    metadata = {k: recipe[k] for k in ("task_id", "mapping_ref", "profile_id", "grasp_guidance") if k in recipe}
     next_recipe = dict(metadata, **result, recipe_id=recipe_id, version=PROGRAM_VERSION,
                        generation=dict(generation, model=config["model"], response_id=response_id,
                                        parent_recipe_id=recipe["recipe_id"], feedback_dir=str(feedback_dir),
@@ -101,7 +130,7 @@ def reflect(config, mapping, recipe, feedback_dir, recipe_id, *, data_file, vers
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--initial-recipe", type=Path, required=True)
-    parser.add_argument("--mapping", type=Path, required=True)
+    parser.add_argument("--mapping", type=Path, default=None)
     parser.add_argument("--data-file", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--config", type=Path, default=ROOT / "configs/vlm.yaml")
@@ -114,10 +143,12 @@ def main():
     args = parser.parse_args()
 
     config = yaml.safe_load(args.config.read_text())
-    mapping = json.loads(args.mapping.read_text())
+    evidence, heatmap = build_mapping_inputs(args.data_file)
+    auxiliary_info = {k: evidence[k] for k in AUXILIARY_KEYS if k in evidence}
+    contact_images = [image_input(image) for image in contactpose_images(evidence, heatmap)]
     output = args.output_dir.resolve()
-    prior_dir = ROOT.parent / "weight/prior_dataset/test_002"
-    recipe_path = args.initial_recipe
+    prior_dir = ROOT.parent / "weight/prior_dataset/v1"
+    recipe_path = args.initial_recipe.resolve()
     runtime = ["--seed", str(args.seed), "--device", args.device]
     data_args = ["--data-file", str(args.data_file)]
     recipe_args = [*data_args, "--split", "train", "--reward-recipe", str(recipe_path),
@@ -138,18 +169,23 @@ def main():
                         "--feedback-dir", str(feedback_dir / "frames")], check=True)
         recipe = json.loads(recipe_path.read_text())
         next_recipe_path = output / f"reward_v{version + 1}.json"
-        next_recipe, evaluation = reflect(config, mapping, recipe, feedback_dir, next_recipe_path.stem,
-                                          data_file=args.data_file, version=version, history=history)
-        print(f"Evaluation v{version}: bionic={evaluation['bionic']}; task={evaluation['task']}", flush=True)
+        next_recipe, evaluation = reflect(config, auxiliary_info, contact_images, recipe, feedback_dir,
+                                          next_recipe_path.stem, data_file=args.data_file,
+                                          version=version, history=history)
+        print(f"Evaluation v{version} (recipe={recipe['recipe_id']}, update_reward={evaluation['update_reward']}): "
+              f"bionic={evaluation['bionic']}; task={evaluation['task']}", flush=True)
         subprocess.run([sys.executable, "-m", "vlm_prior_dataset.collect", *data_args, *runtime,
                         "--checkpoint", str(checkpoint), "--num-envs", str(args.num_envs),
                         "--output-dir", str(prior_dir)], check=True)
         subprocess.run([sys.executable, "-m", "vlm_prior_dataset.extract",
                         "--input-dir", str(prior_dir)], check=True)
         if version < rounds:
-            recipe_path = next_recipe_path
-            recipe_path.write_text(json.dumps(next_recipe, ensure_ascii=False, indent=2) + "\n")
-            recipe_args = ["--resume", str(checkpoint), "--reward-recipe-override", str(recipe_path)]
+            if evaluation["update_reward"]:
+                recipe_path = next_recipe_path
+                recipe_path.write_text(json.dumps(next_recipe, ensure_ascii=False, indent=2) + "\n")
+                recipe_args = ["--resume", str(checkpoint), "--reward-recipe-override", str(recipe_path)]
+            else:
+                recipe_args = ["--resume", str(checkpoint)]
 
 
 if __name__ == "__main__":

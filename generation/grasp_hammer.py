@@ -88,7 +88,7 @@ def anygrasp_runtime():
             sys.path[:] = previous_path
 
 
-def infer(input_path, output_path):
+def infer(input_path, output_path, *, apply_nms=True):
     input_path, output_path = Path(input_path).resolve(), Path(output_path).resolve()
     with anygrasp_runtime():
         # 此 SDK 仍使用 NumPy 1.24 移除的别名；只在推理进程补充兼容。
@@ -110,17 +110,21 @@ def infer(input_path, output_path):
             )
         if gg is None or len(gg) == 0:
             raise RuntimeError("AnyGrasp 没有生成抓取候选")
-        gg = gg.nms().sort_by_score()
+        if apply_nms:
+            gg = gg.nms()
+        gg.sort_by_score()
         np.savez(
             output_path, translations=gg.translations, rotations=gg.rotation_matrices,
             depths=gg.depths, widths=gg.widths, scores=gg.scores,
         )
 
 
-def _run_anygrasp(input_path, output_path):
+def _run_anygrasp(input_path, output_path, *, apply_nms=True):
     """把 SDK 输出带回父进程，并保留失败输入，避免临时目录清理后无法复现。"""
     command = [ANYGRASP_PY, "-u", str(Path(__file__).resolve()), "--infer",
                str(input_path), str(output_path)]
+    if not apply_nms:
+        command.append("--no-nms")
     result = subprocess.run(
         command, cwd=ROOT / "weight/local_runtime",
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -143,41 +147,36 @@ def _run_anygrasp(input_path, output_path):
 
 
 def generate_grasps(model, data, frame, *, full_scene=False, workspace_bounds=None,
-                    convert_first=True):
-    # 完整点云按锤柄和锤头颜色定位裁剪；相机点云沿用锤柄附近 0.30 米的工作空间。
+                    convert_first=True, apply_nms=True):
+    from generation.hammer_geometry import graspable_handle_vertices, hammer_vertices
+
     points, colors = frame["points"], frame["colors"]
+    handle, head = hammer_vertices(model)
+    hammer = data.body("hammer_Object")
+    rotation = hammer.xmat.reshape(3, 3)
+    handle_world = graspable_handle_vertices(handle, head) @ rotation.T + hammer.xpos
     if workspace_bounds is not None:
         lower, upper = np.asarray(workspace_bounds)
         workspace = np.all((frame["world_points"] >= lower)
                            & (frame["world_points"] <= upper), axis=1)
-        corners = np.array(np.meshgrid(*zip(lower, upper))).reshape(3, -1).T
-        camera_corners = (corners - frame["camera_pos"]) @ frame["camera_rot"]
-        lims = np.column_stack((camera_corners.min(0), camera_corners.max(0))).ravel()
     elif full_scene:
-        hammer = (np.all(np.isclose(colors, [0.60, 0.39, 0.23]), axis=1)
-                  | np.all(np.isclose(colors, [0.40, 0.40, 0.40]), axis=1))
-        hammer_points = frame["world_points"][hammer]
-        lower, upper = hammer_points.min(axis=0) - 0.07, hammer_points.max(axis=0) + 0.07
+        hammer_world = np.concatenate((handle, head)) @ rotation.T + hammer.xpos
+        lower, upper = hammer_world.min(0) - 0.07, hammer_world.max(0) + 0.07
         workspace = np.all((frame["world_points"] >= lower)
                            & (frame["world_points"] <= upper), axis=1)
     else:
-        handle = data.geom("hammer_handle")
-        workspace = np.linalg.norm(frame["world_points"] - handle.xpos, axis=1) < 0.30
+        center = (handle_world.min(0) + handle_world.max(0)) / 2
+        workspace = np.linalg.norm(frame["world_points"] - center, axis=1) < 0.30
+    # 工作区保留支架上下文，候选范围按相机坐标下的真实柄身外扩 2 cm。
+    handle_camera = (handle_world - frame["camera_pos"]) @ frame["camera_rot"]
+    lims = np.column_stack((handle_camera.min(0) - 0.02, handle_camera.max(0) + 0.02)).ravel()
     points, colors = points[workspace], colors[workspace]
-    # 保留上下文点云，用相机坐标下锤柄外扩 0.02 米的包围盒限定抓取工作区。
-    if workspace_bounds is None:
-        handle = data.geom("hammer_handle")
-        center = (handle.xpos - frame["camera_pos"]) @ frame["camera_rot"]
-        axis = frame["camera_rot"].T @ handle.xmat.reshape(3, 3)[:, 2]
-        radius, half_length = model.geom("hammer_handle").size[:2]
-        extent = half_length * np.abs(axis) + radius + 0.02
-        lims = np.column_stack((center - extent, center + extent)).ravel()
 
     with TemporaryDirectory() as directory:
         input_path = Path(directory) / "cloud.npz"
         output_path = Path(directory) / "grasps.npz"
         np.savez(input_path, points=points, colors=colors, lims=lims)
-        _run_anygrasp(input_path, output_path)
+        _run_anygrasp(input_path, output_path, apply_nms=apply_nms)
         with np.load(output_path) as output:
             grasps = {name: output[name] for name in output.files}
 
@@ -209,4 +208,4 @@ def candidate_to_mount(grasps, i, *, extra_depth=0.03):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--infer":
-        infer(Path(sys.argv[2]), Path(sys.argv[3]))
+        infer(Path(sys.argv[2]), Path(sys.argv[3]), apply_nms="--no-nms" not in sys.argv[4:])

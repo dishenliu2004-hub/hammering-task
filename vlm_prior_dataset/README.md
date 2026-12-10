@@ -7,7 +7,7 @@
 ## 数据流与文件
 
 ```text
-256 场景 bank + checkpoint + Tool Profile
+300 场景 bank + checkpoint + Tool Profile
   → collect：每场景最高分 AnyGrasp + Actor 残差 + 完整任务
   → 256 条 Episode + 全场景初始 RGB-D + 代表性四阶段回放
   → features：全量几何与任务统计
@@ -31,7 +31,7 @@
 ## 完整操作
 
 在项目根目录使用现有 hammer 环境。以下 bank 和 checkpoint 为本地实际路径，
-可替换成其他已训练 checkpoint；使用新的输出目录采集完整 256 场景。
+可替换成其他已训练 checkpoint；统一在 `weight/prior_dataset/v1/` 采集完整 256 场景。
 
 ```bash
 conda activate hammer
@@ -42,7 +42,7 @@ python -m vlm_prior_dataset.collect \
   --data-file weight/hammer_rl/reset_bank_v1_256.npz \
   --checkpoint weight/hammer_rl/runs/vlm_20261204_125050/ppo_v3/model_best.pt \
   --split all --episodes 0 --num-envs 16 --device cuda:0 \
-  --output-dir weight/hammer_rl/vlm_prior_dataset/prior_001
+  --output-dir weight/prior_dataset/v1
 ```
 
 `episodes=0` 表示当前划分的全部场景；正数只取相应数量场景，上限为当前划分场景数。
@@ -66,7 +66,7 @@ export OPENAI_BASE_URL=<现有服务地址>
 export OPENAI_API_KEY=<现有密钥>
 
 python -m vlm_prior_dataset.extract \
-  --input-dir weight/hammer_rl/vlm_prior_dataset/prior_001 \
+  --input-dir weight/prior_dataset/v1 \
   --config vlm_prior_dataset/configs/prior.yaml
 ```
 
@@ -81,7 +81,7 @@ Python 统计和全部 active 历史知识。图片逐格标注 scene_id、RGB/�
 
 ```bash
 python -m vlm_prior_dataset.retrieve \
-  --knowledge weight/hammer_rl/vlm_prior_dataset/prior_001/prior_knowledge.jsonl
+  --knowledge weight/prior_dataset/v1/prior_knowledge.jsonl
 ```
 
 Python 接口保持：
@@ -156,7 +156,7 @@ Python 按操作管理知识：
 ## 输出目录
 
 ```text
-weight/hammer_rl/vlm_prior_dataset/<run_id>/
+weight/prior_dataset/v1/
 ├── episodes.jsonl
 ├── manifest.json
 ├── visual_examples/

@@ -2,7 +2,7 @@ model: qwen4-max
 max_output_tokens: 262144
 prompt: prompts/extract_priors.md
 reconcile_prompt: prompts/reconcile_priors.md
-expected_scene_count: 256
+expected_scene_count: 300
 montage_rows: 4
 montage_columns: 4
 prior_max_items: 12

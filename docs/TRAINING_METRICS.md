@@ -280,7 +280,7 @@ R = 2 capture + 3 lift_progress + 10 lift_success + 5 grasp_before_swing
 
 ### 6.1 VLM 闭环的评估输出
 
-每阶段训练结束后，调度器用该阶段按训练总奖励选出的 `model_best.pt` 执行 `--split eval --policy trained --selection sdk --episodes 0 --headless`，下一阶段也从该最佳模型续训。`--episodes 0` 在该选择模式下评估所有 `eval` 场景，每场景执行一次。评估从 checkpoint 同目录的 `run_config.json` 读取当轮配方和锤头额外质量。该划分参与奖励修正，独立测试可使用 `hammer_rl.prepare --test-set` 生成的另一份缓存。 [闭环调度器](../vlm_reward/reward_evolution.py) · [评估入口](../hammer_rl/evaluate.py)
+每阶段训练结束后，调度器用该阶段按训练总奖励选出的 `model_best.pt` 执行 `--split eval --policy trained --selection sdk --episodes 0 --headless`，下一阶段也从该最佳模型续训。`--episodes 0` 在该选择模式下评估所有 `eval` 场景，每场景执行一次。评估从 checkpoint 同目录的 `run_config.json` 读取当轮配方和锤头额外质量。该划分参与奖励修正，独立测试可使用 `generation.prepare --test-set` 生成的另一份缓存。 [闭环调度器](../vlm_reward/reward_evolution.py) · [评估入口](../hammer_rl/evaluate.py)
 
 | 阶段输出 | 内容 |
 | --- | --- |

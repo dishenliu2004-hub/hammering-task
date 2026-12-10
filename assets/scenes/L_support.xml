@@ -33,6 +33,11 @@
 
   <compiler angle="radian" inertiafromgeom="auto"/>
 
+  <asset>
+    <texture name="blue_steel" type="cube" file="textures/realistic/darkwood.png"/>
+    <material name="blue_steel" texture="blue_steel"/>
+  </asset>
+
   <worldbody>
 
     <!-- L 形支架 -->
@@ -50,7 +55,7 @@
             pos="0.01 0 0.185"
             size="0.01 0.10 0.185"
             density="1000"
-            rgba="0.20 0.55 0.85 1"
+            material="blue_steel"
             contype="1"
             conaffinity="1"
             priority="1"
@@ -69,7 +74,7 @@
             pos="0.22 0 0.06"
             size="0.20 0.10 0.06"
             density="1000"
-            rgba="0.20 0.55 0.85 1"
+            material="blue_steel"
             contype="1"
             conaffinity="1"
             priority="1"

@@ -21,6 +21,13 @@
 -->
 <mujoco model="graspable_cylinder_with_endface_force_sensor">
   <compiler angle="radian" fusestatic="false"/>
+
+  <asset>
+    <texture name="brushed_steel" type="cube" file="textures/realistic/sensor_brushed_steel.png"/>
+    <material name="brushed_steel" texture="brushed_steel"/>
+    <texture name="circular_machined" type="cube" file="textures/realistic/sensor_circular_machined.png"/>
+    <material name="circular_machined" texture="circular_machined" rgba="0.8 0.8 0.8 1"/>
+  </asset>
   
   <worldbody>
       <body name="graspable_cylinder" pos="0 0 0.065">
@@ -30,7 +37,7 @@
       <geom name="cylinder_body_collision" type="cylinder"
             pos="0 0 -0.001" size="0.040 0.049"
             density="1000"
-            rgba="0.25 0.52 0.80 1"
+            material="brushed_steel"
             contype="1" conaffinity="1" condim="4"
             friction="1.0 0.005 0.0001"/>
 
@@ -41,15 +48,15 @@
         <geom name="cylinder_endface_collision" type="cylinder"
               pos="0 0 0" size="0.040 0.001"
               mass="0.002"
-              rgba="0.93 0.45 0.20 1"
+              material="circular_machined"
               contype="1" conaffinity="1" condim="4"
               friction="1.0 0.005 0.0001"/>
 
         <!-- +Z 圆形端面周围的接触检测区域。
-             标记点（site）不贡献碰撞形状或质量。 -->
+             默认隐藏该标记，避免遮挡端盖贴图。 -->
         <site name="endface_touch_zone" type="cylinder"
               pos="0 0 0.001" size="0.0405 0.0015"
-              rgba="1 0.4 0.15 0.15"/>
+              rgba="1 0.4 0.15 0.15" group="4"/>
 
         <!-- 力传感器坐标系：+Z 为端面朝外的法向方向。 -->
         <site name="endface_force_frame" type="sphere"

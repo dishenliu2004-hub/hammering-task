@@ -17,7 +17,7 @@ MUJOCO_GL=osmesa MPLBACKEND=Agg python visualization/vlm-scene-context/scripts/e
 `--data-file` 和 `--output-dir` 必填，`--scene-id` 默认为 `0`。附加以下参数可读取全部五字段历史先验：
 
 ```bash
---knowledge data/prior_dataset/test_001/prior_knowledge.jsonl
+--knowledge weight/prior_dataset/v1/prior_knowledge.jsonl
 ```
 
 按实际缓存与输出位置替换路径。脚本根据自身位置定位项目，输入、输出参数中的相对路径以当前工作目录为准。
@@ -44,4 +44,4 @@ MUJOCO_GL=osmesa MPLBACKEND=Agg python visualization/vlm-scene-context/scripts/e
 - 物体位姿与物理属性来自仿真缓存和模型，候选局部特征包含由这些真值派生的信息。图像提供当前相机视野的证据。
 - 该输入描述决策前初态和执行规则；固定轨迹的实际位姿依赖后续抓持关系。抬升成功、掉落、各击力度等本回合执行结果不在输入中。
 
-实现直接复用 `hammer_rl/vlm_grasp_selection.py` 中的 `scene_context()`、`hammer_rl.prepare.export_scene_context()`、现有几何/夹爪描述、图像编码及全量先验读取。导出过程中只恢复和渲染缓存初态，不执行抓取、生成候选、调用 VLM 或启动训练。
+实现直接复用 `hammer_rl/vlm_grasp_selection.py` 中的 `scene_context()`、`generation.prepare.export_scene_context()`、现有几何/夹爪描述、图像编码及全量先验读取。导出过程中只恢复和渲染缓存初态，不执行抓取、生成候选、调用 VLM 或启动训练。

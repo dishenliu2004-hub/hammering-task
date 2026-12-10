@@ -8,8 +8,6 @@ from tensordict import TensorDict
 from mjlab.managers.event_manager import RecomputeLevel, requires_model_fields
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_conjugate, quat_mul
 
-from generation.hammer_geometry import HEAD_CENTER_LOCAL
-
 STATE_FIELDS = ("qpos", "qvel", "act", "ctrl", "mocap_pos", "mocap_quat", "eq_active",
                 "qfrc_applied", "xfrc_applied", "qacc_warmstart")
 FINGER_GEOMS = tuple(f"gripper_hand_{side}_fingertip_{part}"
@@ -34,7 +32,7 @@ def initialize_task(env):
         open_ctrl=torch.zeros(env.num_envs, device=env.device),
         sampling_weights=scene_mask.float(),
         selection=None, hammer_id=model.body("hammer_Object").id,
-        handle_geom_id=model.geom("hammer_handle").id,
+        head_center=model.site("hammer_head_center").pos.copy(),
         spring_joint_ids=torch.tensor([model.joint(f"gripper_hand_{side}2_joint").id
                                        for side in ("narrow", "wide")], device=env.device),
         mocap_id=int(model.body_mocapid[model.body("gripper_mount").id]),
@@ -111,7 +109,7 @@ def _initial_observations(env, env_ids, candidate, seed_pos, seed_quat,
         **{key: bank[key][scene] for key in
            ("camera_pos", "camera_quat", "intrinsics", "target_pos", "target_quat")})
     # 所有量冻结于本次决策前；不包含执行后的评分。
-    head_offset = object_pos.new_tensor(HEAD_CENTER_LOCAL).expand_as(object_pos)
+    head_offset = object_pos.new_tensor(task.head_center).expand_as(object_pos)
     support_size = torch.tensor([0.42, 0.20, 0.37], device=env.device).expand(count, -1)
     mass = (model.body_mass[env_ids, task.hammer_id] if env.cfg.randomize_physics else
             task.nominal_mass[task.hammer_id].expand(count))
@@ -151,20 +149,6 @@ def bind_candidates(env, env_ids, candidate):
     return obs
 
 
-def restore_scene_model(model, env_ids, bank, scene_ids, handle_id, hammer_id):
-    sizes = torch.as_tensor(bank["handle_size"][scene_ids], dtype=model.geom_size.dtype,
-                            device=model.geom_size.device)
-    bound = sizes[:, 0] + sizes[:, 1]
-    model.geom_size[env_ids, handle_id, :2] = sizes
-    model.geom_rbound[env_ids, handle_id] = bound
-    model.geom_aabb[env_ids, handle_id, 1, :2] = sizes[:, :1]
-    model.geom_aabb[env_ids, handle_id, 1, 2] = bound
-    for field, key in (("body_pos", "reference_pos"), ("body_quat", "reference_quat")):
-        target = getattr(model, field)
-        target[env_ids, hammer_id] = torch.as_tensor(bank[key][scene_ids], dtype=target.dtype,
-                                                    device=target.device)
-
-
 def restore_scene_state(data, env_ids, bank, scene_ids):
     for name in STATE_FIELDS:
         target = getattr(data, name)
@@ -172,10 +156,8 @@ def restore_scene_state(data, env_ids, bank, scene_ids):
     data.time[env_ids] = 0
 
 
-@requires_model_fields("body_pos", "body_quat", "geom_size", "geom_rbound", "geom_aabb",
-                       recompute=RecomputeLevel.set_const_0)
 def reset_scene(env, env_ids):
-    task, model = env.hammer, env.sim.model
+    task = env.hammer
     bank, count = task.bank, len(env_ids)
     if task.selection is None:
         scene = torch.multinomial(task.sampling_weights, count, replacement=True)
@@ -184,7 +166,6 @@ def reset_scene(env, env_ids):
         scene, candidate = task.selection
         scene, candidate = scene[env_ids], candidate[env_ids]
     task.scene_id[env_ids] = scene
-    restore_scene_model(model, env_ids, bank, scene, task.handle_geom_id, task.hammer_id)
     restore_start(env, env_ids, candidate)
 
 

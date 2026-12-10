@@ -6,7 +6,8 @@ import mujoco
 import numpy as np
 from scipy.spatial import ConvexHull
 import torch
-import trimesh
+
+from generation.hammer_geometry import HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY, geom_ids, mesh_vertices
 
 
 ENC_THETA_MAX_N_DEG = 66.129901697435
@@ -18,30 +19,15 @@ ENCLOSURE_EPSILON = 1e-8
 
 def build_enclosure_geometry(model, device):
     """缓存关节/site 索引、外切线局部方向及膨胀 1 mm 的目标碰撞凸包。"""
-    # 来自 direct_rollout._body_convex_parts；本场景目标为单刚体锤子。
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
     hammer = model.body("hammer_Object").id
-    handle = model.geom("hammer_handle").id
-    root_rotation = data.xmat[hammer].reshape(3, 3)
     parts = []
-    for geom_id in np.flatnonzero(model.geom_bodyid == hammer):
-        if not (model.geom_contype[geom_id] or model.geom_conaffinity[geom_id]):
-            continue
-        if model.geom_type[geom_id] == mujoco.mjtGeom.mjGEOM_CAPSULE:
-            radius, half_length = model.geom_size[geom_id, :2]
-            vertices = trimesh.creation.capsule(radius=radius, height=2 * half_length).vertices
-        else:
-            mesh_id = model.geom_dataid[geom_id]
-            start = model.mesh_vertadr[mesh_id]
-            vertices = model.mesh_vert[start:start + model.mesh_vertnum[mesh_id]]
-        rotation = data.geom_xmat[geom_id].reshape(3, 3)
-        local = ((vertices @ rotation.T + data.geom_xpos[geom_id]) - data.xpos[hammer]) @ root_rotation
-        equations = ConvexHull(local).equations.copy()
-        equations[:, 3] -= 0.001 * np.linalg.norm(equations[:, :3], axis=1)
-        if geom_id == handle:
-            handle_part_index = len(parts)
-        parts.append(torch.tensor(equations, dtype=torch.float32, device=device))
+    for name in (HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY):
+        for geom_id in geom_ids(model, name):
+            equations = ConvexHull(mesh_vertices(model, geom_id)).equations
+            equations[:, 3] -= 0.001 * np.linalg.norm(equations[:, :3], axis=1)
+            parts.append(torch.tensor(equations, dtype=torch.float32, device=device))
 
     base = model.body("gripper_base_link").id
     palm = model.geom("gripper_base_collision_part1").id
@@ -60,7 +46,6 @@ def build_enclosure_geometry(model, device):
     directions /= np.linalg.norm(directions, axis=1, keepdims=True)
     return SimpleNamespace(
         hammer=hammer, base=base, convex_parts=tuple(parts), support_height=float(palm_local[:, 2].max()),
-        handle_part_index=handle_part_index,
         second_joints=torch.tensor([model.joint(f"gripper_hand_{side}2_joint").id for side in sides], device=device),
         distal_joints=torch.tensor([model.joint(f"gripper_hand_{side}3_joint").id for side in sides], device=device),
         distal_bodies=torch.tensor([model.body(f"gripper_hand_{side}3_Link").id for side in sides], device=device),
@@ -142,7 +127,7 @@ def enclosure_score(left, right, outer_any):
     return torch.where(upper <= ENCLOSURE_EPSILON, 0.0, torch.where(outer_any, negative, positive))
 
 
-def compute_enclosure_score(data, geometry, palm_contact, handle_planes):
+def compute_enclosure_score(data, geometry, palm_contact):
     """返回闭合末帧的 y_true_enc * S_enc(angle)，每个环境一个得分。"""
     base_rotation = data.xmat[:, geometry.base].reshape(-1, 3, 3)
     origins = data.site_xpos[:, geometry.origins]
@@ -153,7 +138,6 @@ def compute_enclosure_score(data, geometry, palm_contact, handle_planes):
     origins_local = (origins - data.xpos[:, geometry.hammer, None]) @ target_rotation
     directions_local = directions @ target_rotation
     convex_parts = [part.unsqueeze(0).expand(origins.shape[0], -1, -1) for part in geometry.convex_parts]
-    convex_parts[geometry.handle_part_index] = handle_planes
     penetration = _segment_union_inside_length(origins_local, directions_local, lengths, convex_parts)
     true_enclosure = palm_contact & valid & (penetration <= 0.003).all(-1)
 

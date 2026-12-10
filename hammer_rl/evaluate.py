@@ -85,7 +85,7 @@ def main():
     parser.add_argument("--split", choices=("train", "eval"), default="eval")
     parser.add_argument("--policy", choices=("zero", "trained"), default="zero")
     parser.add_argument("--selection", choices=("sdk", "vlm_prior"), default="sdk")
-    parser.add_argument("--knowledge", type=Path, default=Path("weight/prior_dataset/test_002/prior_knowledge.jsonl"))
+    parser.add_argument("--knowledge", type=Path, default=Path("weight/prior_dataset/v1/prior_knowledge.jsonl"))
     parser.add_argument("--vlm-config", type=Path, default=Path("vlm_reward/configs/vlm.yaml"))
     parser.add_argument("--vlm-concurrency", type=int, default=4)
     parser.add_argument("--checkpoint", type=Path)

@@ -18,12 +18,11 @@ from mjlab.scene import SceneCfg
 from mjlab.sensor import ContactSensorCfg, ContactMatch
 from mjlab.sim import MujocoCfg, SimulationCfg
 
-from generation.hammer_inertia import add_head_mass
+from generation.hammer_generate import SCENE, hammer_scene_spec
+from generation.hammer_geometry import HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY
 from generation.measurements import measured_value
 from generation.actions import SHAPING_SCORES, GraspResidualActionCfg, attempt_substeps, collect_attempt
 from generation import observations, rewards, resets, terminations, curriculum
-
-SCENE = Path(__file__).resolve().parents[1] / "assets/scenes/scene.xml"
 
 
 @dataclass(kw_only=True)
@@ -46,15 +45,6 @@ class HammerEnvCfg(ManagerBasedRlEnvCfg):
     impact_window_s: float = 0.04  # 首次有效命中后的冲量积分窗口，s
     impulse_scale: float = 1.0  # 保留原法向冲量尺度，N·s；逐场景 SGS 不使用
     force_ref_n: float = 10.0  # 三次力度奖励的参考力，N
-
-
-def hammer_scene_spec(scene_path, hammer_head_extra_mass):
-    source = mujoco.MjSpec.from_file(str(scene_path))
-    add_head_mass(source, hammer_head_extra_mass)
-    source.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
-    source.option.noslip_iterations = 0
-    source.geom("hammer_head").condim = 6
-    return source
 
 
 def hammer_mujoco_cfg(opt):
@@ -94,7 +84,7 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
         # 指面与锤柄接触：抓持判定。
         ContactSensorCfg(name="handle_contact",
             primary=ContactMatch(mode="geom", pattern=resets.FINGER_GEOMS),
-            secondary=ContactMatch(mode="geom", pattern="hammer_handle"),
+            secondary=ContactMatch(mode="body", pattern=HANDLE_COLLISION_BODY),
             fields=("found", "force"), reduce="maxforce", num_slots=2),
         # 掌面与整个锤子的接触：闭合末帧的严格真包络判定。
         # 保留 128 个输出槽，逐点判断法向力。
@@ -105,11 +95,11 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
         # 锤柄在基座前端支撑面的有效顶靠。
         ContactSensorCfg(name="handle_seat_contact",
             primary=ContactMatch(mode="geom", pattern="gripper_base_collision_part1"),
-            secondary=ContactMatch(mode="geom", pattern="hammer_handle"),
+            secondary=ContactMatch(mode="body", pattern=HANDLE_COLLISION_BODY),
             fields=("found", "force", "pos", "normal"), reduce="none", num_slots=128),
         # 锤头与端盖合力：有效敲击评分。
         ContactSensorCfg(name="head_contact",
-            primary=ContactMatch(mode="geom", pattern="hammer_head"),
+            primary=ContactMatch(mode="body", pattern=HEAD_COLLISION_BODY),
             secondary=ContactMatch(mode="geom", pattern="cylinder_cylinder_endface_collision"),
             fields=("found", "force"), reduce="netforce"),
     )
@@ -135,7 +125,7 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
         reward_recipe=loaded_recipe, record_shaping_scores=loaded_recipe is None or record_shaping_scores,
         scene=SceneCfg(num_envs=num_envs, sensors=sensors,
             spec_fn=partial(_attach_scene, hammer_head_extra_mass=hammer_head_extra_mass)),
-        sim=SimulationCfg(nconmax=64, njmax=512, contact_sensor_maxmatch=4,
+        sim=SimulationCfg(nconmax=128, njmax=1024, contact_sensor_maxmatch=128,
                           mujoco=hammer_mujoco_cfg(opt)),
         decimation=decimation, episode_length_s=decimation * opt.timestep,
         # 单次尝试结束即 terminal，奖励不乘 dt。

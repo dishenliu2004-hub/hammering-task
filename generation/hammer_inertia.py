@@ -1,7 +1,11 @@
 """普通流程与强化学习共用的锤头增重计算。"""
 
+from pathlib import Path
+
 import mujoco
 import numpy as np
+
+HAMMER_ASSETS = Path(__file__).resolve().parents[1] / "assets/hammer"
 
 
 def add_head_mass(spec: mujoco.MjSpec, extra_mass: float) -> None:
@@ -10,12 +14,12 @@ def add_head_mass(spec: mujoco.MjSpec, extra_mass: float) -> None:
         return
 
     hammer = spec.body("hammer_Object")
-    head = spec.geom("hammer_head")
+    head = spec.geom("hammer_head_visual")
     mesh = spec.mesh(head.meshname)
 
     # 由 MuJoCo 根据现有网格计算新增部分的质心和惯量。
     extra = mujoco.MjSpec()
-    extra.add_mesh(name="head", uservert=mesh.uservert, userface=mesh.userface,
+    extra.add_mesh(name="head", file=str(HAMMER_ASSETS / mesh.file),
                    scale=mesh.scale, inertia=mesh.inertia)
     body = extra.worldbody.add_body()
     body.add_freejoint()

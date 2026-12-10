@@ -55,14 +55,13 @@ def render_grasps(bank, metrics, directory):
     scenes, candidates, residuals = (metrics[key] for key in ("scene_id", "candidate_id", "residual"))
     rows = np.linspace(0, len(scenes) - 1, min(10, len(scenes))).round().astype(int)
     spec = hammer_scene_spec(SUSPENDED_SCENE, float(bank["hammer_head_extra_mass"]))
+    model = spec.compile()
     source = mujoco.MjModel.from_xml_path(str(SCENE))
     fingers = [source.joint(i) for i in range(source.njnt) if source.joint(i).name.startswith("gripper_hand_")]
     directory.mkdir(parents=True, exist_ok=True)
     index = []
     for row in rows:
         scene, candidate = int(scenes[row]), int(candidates[row])
-        spec.geom("hammer_handle").size[:2] = bank["handle_size"][scene]
-        model = spec.compile()
         data = mujoco.MjData(model)
         qpos, qvel = bank["qpos"][scene], bank["qvel"][scene]
         for joint in fingers:

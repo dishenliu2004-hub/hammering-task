@@ -81,7 +81,7 @@ PRIOR_SCHEMA = object_schema(
 )
 
 
-def extraction_schema(scene_ids, prior_max_items=12, expected_scene_count=256):
+def extraction_schema(scene_ids, prior_max_items=12, expected_scene_count=300):
     """同一请求完成全部场景评价、新知识提炼和历史知识协调。"""
     prior = object_schema(proposal_id=STRING, **PRIOR_SCHEMA["properties"])
     assessment = object_schema(
@@ -97,6 +97,6 @@ def extraction_schema(scene_ids, prior_max_items=12, expected_scene_count=256):
         target_knowledge_ids=array_schema(STRING), rationale=STRING,
         updated_prior=dict(anyOf=[PRIOR_SCHEMA, {"type": "null"}]))
     return object_schema(
-        placement_assessments=array_schema(assessment, expected_scene_count),
         priors=dict(type="array", maxItems=prior_max_items, items=prior),
-        knowledge_actions=dict(type="array", maxItems=prior_max_items, items=action))
+        knowledge_actions=dict(type="array", maxItems=prior_max_items, items=action),
+        placement_assessments=array_schema(assessment, expected_scene_count))

@@ -17,7 +17,7 @@ from hammer_rl.collection import HammerCollectionEnv, candidate_batches
 from hammer_rl.env_cfg import make_env_cfg
 from hammer_rl.evaluate import _TerminalMetrics, save_feedback
 from hammer_rl.inference import load_models
-from hammer_rl.prepare import export_scene_context
+from generation.prepare import export_scene_context
 from mapping.omnipicker_adapter import home_gripper_reference, load_gripper_home
 
 from ..features import extract_features, outcome_category, pose, relative_pose
@@ -48,19 +48,16 @@ def _model_geometry(model, size, profile, gripper):
     frame = _tool_frame(profile)
     origin = np.asarray(profile["tool_frame"]["origin_body_local_m"])
     fields = profile["model_fields"]
-    handle = model.geom(fields["graspable_geom"])
-    functional = model.geom(fields["functional_geom"])
+    functional = model.site("hammer_head_center")
     body = model.body(fields["tool_body"])
-    radius, half_length = size
-    axis = _rotation(handle.quat).apply([0, 0, 1])
-    axis *= np.sign(np.dot(axis, profile["graspable_part"]["axis_local"]))
-    endpoints = [frame.inv().apply(handle.pos - origin + sign * (half_length + radius) * axis)
-                 for sign in (-1, 1)]
+    half_width, half_length = size
+    axis = np.asarray(profile["graspable_part"]["axis_local"])
+    endpoints = [frame.inv().apply(sign * half_length * axis - origin) for sign in (-1, 1)]
     inertia_rotation = frame.inv() * _rotation(body.iquat)
     inertia = inertia_rotation.as_matrix() @ np.diag(body.inertia) @ inertia_rotation.as_matrix().T
     geometry = dict(
-        graspable_length_m=float(2 * (half_length + radius)), graspable_width_m=float(2 * radius),
-        depth_reference_m=float(2 * radius),
+        graspable_length_m=float(2 * half_length), graspable_width_m=float(2 * half_width),
+        depth_reference_m=float(2 * half_width),
         functional_end_center_tool_m=frame.inv().apply(functional.pos - origin).tolist(),
         tool_mass_kg=float(body.mass[0]), tool_inertia_kg_m2=inertia.tolist(),
         center_of_mass_tool_m=frame.inv().apply(body.ipos - origin).tolist(),

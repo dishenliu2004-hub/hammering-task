@@ -26,10 +26,10 @@ SIGNALS = {
     **OUTCOMES,
     "drop": "有效抬升后持续失去双侧接触的事件，0/1",
     "hold_time": "有效抬升后至挥击前保持双侧接触且未掉落的累计秒数",
-    "handle_radius": "本场景锤柄半径，m", "handle_half_length": "本场景锤柄半长，m",
-    "prior_u": "本轮映射参考抓持中心的沿柄坐标，以目标柄半长为单位",
-    "prior_sigma": "本轮映射参考区域宽度，与 prior_u 同单位",
-    **{f"prior_axis_{axis}": f"本轮参考闭合轴在锤子局部系的 {axis} 分量" for axis in "xyz"},
+    "handle_radius": "锤柄可抓区的最大横向半宽，m", "handle_half_length": "锤柄可抓区的轴向半长，m",
+    "prior_u": "本轮参考抓持中心的沿柄坐标，以目标柄半长为单位（可选参考量）",
+    "prior_sigma": "本轮参考抓持区域宽度，与 prior_u 同单位（可选参考量）",
+    **{f"prior_axis_{axis}": f"本轮参考闭合轴在锤子局部系的 {axis} 分量（可选参考量）" for axis in "xyz"},
     **{f"{stage}_{name}": f"{stage} 阶段末端：{meaning}"
        for stage in STAGES for name, meaning in SNAPSHOT_FIELDS.items()},
     **{f"{name}_{i}": f"第 {i} 击：{meaning}" for i in (1, 2, 3) for name, meaning in (

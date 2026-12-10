@@ -9,7 +9,7 @@ import numpy as np
 import yaml
 
 from generation.grasp_hammer import candidate_to_mount
-from hammer_rl.prepare import export_scene_context
+from generation.prepare import export_scene_context
 from mapping.omnipicker_adapter import home_gripper_reference, load_gripper_home
 from vlm_prior_dataset.adapters.hammer import _model_geometry, _rotation, _tool_frame
 from vlm_prior_dataset.extract import _round_numbers
@@ -20,8 +20,9 @@ from vlm_reward.api_client import design
 from vlm_reward.rgbd_context import rgbd_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
+RETRIEVE_PRIORS_PROMPT = (ROOT / "vlm_prior_dataset/prompts/retrieve_priors.md").read_text(encoding="utf-8").strip()
 
-PROMPT = """你是本项目 OmniPicker 夹爪的锤子抓姿调整器。
+PROMPT = f"""你是本项目 OmniPicker 夹爪的锤子抓姿调整器。
 先读取唯一一张初始深度伪彩图、depth_camera 相机标定和 anygrasp_candidates 中的最高分抓姿，
 再读取指定训练权重对该抓姿施加局部残差后得到的 policy_mount_pose_world。
 综合这两个位姿和 retrieved_priors 中的先验知识，调整位置、旋转、宽度或深度，得到适合抓住锤柄、
@@ -48,8 +49,7 @@ planned_grasp_center_tool_m 是计划中心而非实测接触点；grasp_region_
 返回的 depths 仅为调整后的 AnyGrasp 原始深度，不预加这 0.03 米。
 执行端会统一完成开度标定、TCP 到基座转换，并且只叠加一次额外深入量。
 结合深度图中的锤柄、支架空间、接近及闭合方向、持握稳定性和敲击需求判断。
-如果输入含 retrieved_priors，读取全部现有知识内容字段，结合 knowledge_level、applicability、limitations、目标指标和证据
-判断其对当前场景的适用性，再指导调整；未验证的跨工具迁移只作为假设。
+{RETRIEVE_PRIORS_PROMPT}
 返回来源 candidate_id、最终绝对抓姿 translations、rotations、widths、depths，
 以及不超过40字符的中文短句 reason，仅说明主要选择或调整依据，不逐候选比较或展开推导。
 返回的浮点数最多保留4位小数，去掉多余尾零；candidate_id 保持整数。

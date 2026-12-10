@@ -12,7 +12,6 @@ from mjlab.utils.lab_api.math import (axis_angle_from_quat, quat_apply, quat_app
     quat_box_plus, quat_conjugate, quat_error_magnitude, quat_mul)
 
 from generation.enclosure import build_enclosure_geometry, compute_enclosure_score, compute_handle_seating
-from generation.hammer_geometry import HEAD_CENTER_LOCAL, STRIKE_FACE_CENTER_LOCAL
 from .resets import initialize_task, pregrasp_position
 from .rewards import force_mean_min
 
@@ -135,8 +134,9 @@ class GraspResidualAction(ActionTerm):
             [model.body("gripper_dynamic_base").id, self.hammer])), device=self.device)
         self.gravity = torch.tensor(model.opt.gravity.copy(), dtype=torch.float32, device=self.device)
         self._raw_action = torch.zeros((env.num_envs, 6), device=self.device)
-        self.head_local = self._raw_action.new_tensor(HEAD_CENTER_LOCAL).expand(env.num_envs, -1)
-        self.face_local = self._raw_action.new_tensor(STRIKE_FACE_CENTER_LOCAL).expand(env.num_envs, -1)
+        self.head_local = self._raw_action.new_tensor(self.task.head_center).expand(env.num_envs, -1)
+        self.face_local = self._raw_action.new_tensor(
+            model.site("hammer_strike_face_center").pos).expand(env.num_envs, -1)
         self.unit = torch.eye(3, device=self.device).expand(env.num_envs, -1, -1)
         self.identity = torch.zeros((env.num_envs, 4), device=self.device)
         self.identity[:, 0] = 1
@@ -448,7 +448,7 @@ class GraspResidualAction(ActionTerm):
     def _closure_snapshot(self, k):
         if self._env.cfg.record_shaping_scores:
             self._store(self.closure_enclosure, compute_enclosure_score(self._env.sim.data, self.enclosure_geometry,
-                self.palm_frames >= 5, self.task.bank["handle_convex_planes"][self.task.scene_id]))
+                self.palm_frames >= 5))
         self._store(self.values["capture"], (self.left.float() + self.right.float()) / 2)
         p, q = self._relative_pose()
         self._store(self.relative_closure_pos, p)

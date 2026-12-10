@@ -7,17 +7,17 @@
   "graspable_part": {
     "name": "handle",
     "type": "elongated_handle",
-    "model_geom": "hammer_handle",
+    "model_geom": "hammer_handle_visual",
     "axis_local": [1, 0, 0],
     "segment_start_semantic": "functional_end",
     "segment_end_semantic": "free_end",
-    "segment_boundary_rule": "capsule_full_extent",
+    "segment_boundary_rule": "exposed_mesh_extent",
     "depth_reference": "graspable_width_m"
   },
   "functional_part": {
     "name": "hammer_head",
     "type": "impact_head",
-    "model_geom": "hammer_head",
+    "model_geom": "hammer_head_visual",
     "task_load_axis_local": [0, 0, 1]
   },
   "tool_frame": {
@@ -35,8 +35,8 @@
   },
   "model_fields": {
     "tool_body": "hammer_Object",
-    "graspable_geom": "hammer_handle",
-    "functional_geom": "hammer_head"
+    "graspable_geom": "hammer_handle_visual",
+    "functional_geom": "hammer_head_visual"
   },
   "support_frame": {
     "model_body": "support_L_support",

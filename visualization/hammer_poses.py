@@ -12,7 +12,7 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
-from hammer_rl.prepare import STATE_FIELDS, create_scene
+from generation.prepare import STATE_FIELDS, create_scene
 
 
 def main():
@@ -49,17 +49,12 @@ def main():
             if next_requested:
                 next_requested = False
                 index += 1
-                next_model, next_data = generate_scene(index)
+                _, next_data = generate_scene(index)
                 with viewer.lock():
-                    hammer = model.body("hammer_Object")
-                    hammer.pos[:] = next_model.body("hammer_Object").pos
-                    hammer.quat[:] = next_model.body("hammer_Object").quat
-                    mujoco.mj_setConst(model, data)
                     for name in STATE_FIELDS:
                         getattr(data, name)[:] = getattr(next_data, name)
                     data.time = next_data.time
                     mujoco.mj_forward(model, data)
-                del next_model, next_data
 
             viewer.set_texts((mujoco.mjtFontScale.mjFONTSCALE_100.value,
                               mujoco.mjtGridPos.mjGRID_TOPLEFT.value,

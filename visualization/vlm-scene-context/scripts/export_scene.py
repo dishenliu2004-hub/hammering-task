@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from generation.actions import NUM_STRIKES
 from generation.resets import STATE_FIELDS
 from hammer_rl.env_cfg import SCENE, hammer_scene_spec
-from hammer_rl.prepare import export_scene_context
+from generation.prepare import export_scene_context
 from hammer_rl.vlm_grasp_selection import scene_context
 from mapping.omnipicker_adapter import gripper_description, home_gripper_reference, load_gripper_home
 from vlm_prior_dataset.adapters.hammer import _rotation
@@ -60,11 +60,7 @@ def main():
     with np.load(args.data_file) as source:
         bank = dict(source)
     profile = json.loads((ROOT / "vlm_prior_dataset/profiles/hammer.json").read_text())
-    spec = hammer_scene_spec(SCENE, float(bank["hammer_head_extra_mass"]))
-    spec.geom("hammer_handle").size[:2] = bank["handle_size"][args.scene_id]
-    spec.body("hammer_Object").pos = bank["reference_pos"][args.scene_id]
-    spec.body("hammer_Object").quat = bank["reference_quat"][args.scene_id]
-    model = spec.compile()
+    model = hammer_scene_spec(SCENE, float(bank["hammer_head_extra_mass"])).compile()
     gripper_xml = ROOT / profile["gripper_profile"]["model_xml"]
     _, home = load_gripper_home(gripper_xml)
     reference, _ = home_gripper_reference(home)
@@ -102,7 +98,7 @@ def main():
             depth="计划中心=translations+(depths+candidate_extra_depth_m)*rotations[:,0]；depths 不预加额外深入量。mount 和计划中心已计入额外深入量一次。",
             planned_geometry="计划抓持中心和 home 闭合轴不是实测接触；grasp_region_s 从功能端 0 到自由端 1，截断前值见 grasp_region_s_unclipped。",
             gripper="gripper 描述独立夹爪 home 构型，坐标位于基座系；gripper_max_aperture_m 是 home 指尖间距参考值。",
-            sizes="box 的 size_m 为三轴半尺寸；cylinder 前两项为半径、半长度，第三项未使用；physics.handle_size 为 capsule 半径、圆柱段半长度。",
+            sizes="box 的 size_m 为三轴半尺寸，cylinder 的前两项为半径、半长度。physics.handle_size 为锤柄可抓区的最大横向半宽和轴向半长。",
             inertia="tool.geometry_features.tool_inertia_kg_m2 是工具系下关于质心的惯量矩阵；visual.physics.tool_inertia_kg_m2 是惯性主轴系下的三个主惯量。",
             friction="friction 三分量沿用 MuJoCo 的滑动、扭转、滚动摩擦参数语义。"),
         visual=visual, tool_profile=profile, gripper=gripper_description(gripper_xml),
