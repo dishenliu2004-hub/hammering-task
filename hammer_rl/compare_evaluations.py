@@ -1,7 +1,6 @@
-"""对比原抓姿与知识库引导新抓姿在指定训练权重下的锤击表现。"""
+"""对比训练策略和知识库引导的 VLM 抓姿的锤击表现。"""
 
 import argparse
-import csv
 import json
 from pathlib import Path
 import subprocess
@@ -9,9 +8,7 @@ import sys
 
 import numpy as np
 
-from generation.rewards import mean_strike_force
-
-METRICS = ("lift_success", "grasp_before_swing", "valid_strike", "task_success")
+from generation.measurements import evaluation_summary, write_evaluation_csv
 
 
 def main():
@@ -42,30 +39,25 @@ def main():
         "--device", args.device, "--headless",
     ]
     rows = []
-    for mode, selection in (("trained", "sdk"), ("trained_vlm_prior", "vlm_prior")):
+    for mode, selection in (("trained", "sdk"), ("vlm_prior", "vlm_prior")):
         result_path = output_dir / f"{mode}.npz"
         command = [*evaluation, "--data-file", str(data_file),
-            "--policy", "trained", "--selection", selection,
-            "--checkpoint", str(checkpoint),
+            "--selection", selection,
             "--grasp-depth-offset", str(args.anygrasp_extra_depth - 0.03),
             "--output", str(result_path)]
         if selection == "vlm_prior":
-            command += ["--knowledge", str(args.knowledge), "--vlm-config", str(args.vlm_config),
+            command += ["--policy", "zero", "--hammer-head-extra-mass", str(config["hammer_head_extra_mass"]),
+                        "--knowledge", str(args.knowledge), "--vlm-config", str(args.vlm_config),
                         "--vlm-concurrency", str(args.vlm_concurrency)]
+        else:
+            command += ["--policy", "trained", "--checkpoint", str(checkpoint)]
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL if selection == "sdk" else None)
         with np.load(result_path) as source:
             results = dict(source)
         result_path.unlink()
-        rows.append((mode, len(results["scene_id"]),
-                     *(results[name].mean() * 100.0 for name in METRICS), mean_strike_force(results)))
+        rows.append(evaluation_summary(mode, results))
     comparison_path = output_dir / "metrics_comparison.csv"
-    with comparison_path.open("w", newline="", encoding="utf-8") as comparison_output:
-        comparison_writer = csv.writer(comparison_output)
-        comparison_writer.writerow((
-            "mode", "scenes", "lift_success_percent", "grasp_before_swing_percent",
-            "valid_strike_percent", "task_success_percent", "mean_force_N",
-        ))
-        comparison_writer.writerows(rows)
+    write_evaluation_csv(comparison_path, rows)
     print(comparison_path)
 
 

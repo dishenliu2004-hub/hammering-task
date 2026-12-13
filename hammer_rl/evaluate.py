@@ -17,8 +17,8 @@ from mjlab.utils.lab_api.math import quat_apply
 
 from .collection import HammerCollectionEnv, candidate_batches
 from .env_cfg import make_env_cfg
-from generation.actions import local_residual, refine_pose
-from generation.measurements import mean_strike_force
+from generation.actions import local_residual
+from generation.measurements import evaluation_summary, mean_strike_force, write_evaluation_csv
 from generation.observations import sync_data
 from .inference import load_models
 
@@ -98,19 +98,35 @@ def main():
     parser.add_argument("--hammer-head-extra-mass", type=float, default=0.0)
     parser.add_argument("--grasp-depth-offset", type=float, default=0.0,
                         help="相对缓存抓姿沿接近方向的深度偏移（米）")
-    parser.add_argument("--output", type=Path, help="保存逐场景指标及局部 6 维残差的 NPZ")
+    parser.add_argument("--output", type=Path, help="保存汇总指标的 CSV 或逐场景指标及局部 6 维残差的 NPZ")
+    parser.add_argument("--replay-grasps", type=Path, help="读取已保存的 VLM 抓姿，可配合 --viewer native 回放")
     parser.add_argument("--feedback-dir", type=Path, help="输出代表性尝试的阶段关键帧和索引")
     args = parser.parse_args()
+    limit = args.episodes or None
+    replay = None
+    if args.replay_grasps:
+        replay = json.loads(args.replay_grasps.read_text())
+        args.selection = "vlm_prior"
+        args.data_file = replay["data_file"]
+        args.split = replay["split"]
+        args.seed = replay["seed"]
+        args.hammer_head_extra_mass = replay["hammer_head_extra_mass"]
+    output_csv = args.output is not None and args.output.suffix.lower() == ".csv"
+    trained_policy = args.selection == "sdk" and args.policy == "trained"
     if args.episodes < 0 or args.num_envs < 1:
         parser.error("episodes 必须非负，num-envs 必须为正")
-    if args.policy == "trained" and args.checkpoint is None:
+    if trained_policy and args.checkpoint is None:
         parser.error("trained 策略需要 --checkpoint")
-    with np.load(args.data_file) as source:
-        scenes = np.flatnonzero(source["split"] == (args.split == "eval"))[:args.episodes or None]
-    if scenes.size == 0:
+    if replay is None:
+        with np.load(args.data_file) as source:
+            scenes = np.flatnonzero(source["split"] == (args.split == "eval"))[:limit].tolist()
+    else:
+        decisions = replay["grasps"][:limit]
+        scenes = [item["scene_id"] for item in decisions]
+    if not scenes:
         parser.error("指定划分下没有抓取候选")
     reward_recipe = None
-    if args.policy == "trained" or args.selection == "vlm_prior":
+    if trained_policy:
         saved = json.loads((args.checkpoint.parent / "run_config.json").read_text())
         args.hammer_head_extra_mass = saved["hammer_head_extra_mass"]
         reward_recipe = saved.get("reward_recipe")
@@ -126,34 +142,24 @@ def main():
     policy = None
     try:
         bank = env.hammer.bank
-        pairs = list(zip(scenes.tolist(), env.hammer.best_candidate.cpu().numpy()[scenes].tolist()))
-        depth_offset = torch.zeros_like(bank["local_pos"])
-        depth_offset[:, 2] = args.grasp_depth_offset
-        bank["local_pos"] += quat_apply(bank["local_quat"], depth_offset)
-        if args.policy == "trained" or args.selection == "vlm_prior":
-            policy, _ = load_models(args.checkpoint, args.device)
         if args.selection == "vlm_prior":
             from .vlm_grasp_selection import generate_grasps, update_candidates
 
-            policy_grasps = {}
-            env.seed(args.seed)
-            for first, selected in candidate_batches(env, pairs, len(scenes)):
-                with torch.no_grad():
-                    positions, quaternions, _ = refine_pose(
-                        env.hammer.seed_pos, env.hammer.seed_quat,
-                        policy(wrapper.get_observations()), cfg.actions["grasp"])
-                for i in range(min(count, len(scenes) - first)):
-                    policy_grasps[int(selected[i, 0])] = dict(
-                        position_m=positions[i].cpu().tolist(),
-                        quaternion_xyzw=quaternions[i, [1, 2, 3, 0]].cpu().tolist())
-            decisions = generate_grasps(
-                args.data_file, scenes.tolist(), env.sim.mj_model, args.knowledge, args.vlm_config,
-                policy_grasps, concurrency=args.vlm_concurrency,
-                extra_depth=0.03 + args.grasp_depth_offset)
+            if replay is None:
+                decisions = generate_grasps(
+                    args.data_file, scenes, env.sim.mj_model, args.knowledge, args.vlm_config,
+                    concurrency=args.vlm_concurrency,
+                    extra_depth=0.03 + args.grasp_depth_offset)
             pairs = update_candidates(bank, decisions)
-            policy = None
+        else:
+            pairs = list(zip(scenes, env.hammer.best_candidate.cpu().numpy()[scenes].tolist()))
+            depth_offset = torch.zeros_like(bank["local_pos"])
+            depth_offset[:, 2] = args.grasp_depth_offset
+            bank["local_pos"] += quat_apply(bank["local_quat"], depth_offset)
+            if trained_policy:
+                policy, _ = load_models(args.checkpoint, args.device)
         env.seed(args.seed)
-        print(f"Evaluation: policy={args.policy}, selection={args.selection}, "
+        print(f"Evaluation: policy={'trained' if trained_policy else 'zero'}, selection={args.selection}, "
               f"scenes={len(scenes)}", flush=True)
         rows = []
         actions = []
@@ -180,7 +186,7 @@ def main():
                 with torch.no_grad():
                     action = (policy(wrapper.get_observations()) if policy is not None else
                               torch.zeros((count, env.action_manager.total_action_dim), device=env.device))
-                    if args.output:
+                    if args.output and not output_csv:
                         residual = local_residual(action, cfg.actions["grasp"])
                         if args.selection == "sdk":
                             residual[:, 2] += args.grasp_depth_offset
@@ -195,6 +201,9 @@ def main():
                     rows.append(dict(scene_id=selected[i][0], candidate_id=selected[i][1],
                         reward=float(reward[i]), **{key: float(value[i]) for key, value in captured.items()}))
                 print(f"Evaluated {len(rows)}/{len(scenes)} episodes", flush=True)
+            if replay is not None and viewer is not None:
+                while viewer.is_running():
+                    time.sleep(0.02)
         if args.feedback_dir:
             save_feedback(env, wrapper, data, rows, torch.cat(actions), args.feedback_dir)
         metrics = {name: np.array([row[name] for row in rows]) for name in rows[0]}
@@ -210,7 +219,20 @@ def main():
             print(f"{name}: mean={mean:.6f}, p50={p50:.6f}, p90={p90:.6f}, max={maximum:.6f}")
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            np.savez(args.output, residual=torch.cat(residuals).cpu().numpy(), **metrics)
+            if output_csv:
+                mode = "trained" if trained_policy else args.selection
+                write_evaluation_csv(args.output, [evaluation_summary(mode, metrics)])
+                print(args.output)
+            else:
+                np.savez(args.output, residual=torch.cat(residuals).cpu().numpy(), **metrics)
+            if args.selection == "vlm_prior":
+                fields = ("scene_id", "candidate_id", "translations", "rotations", "widths", "depths", "execution_pose")
+                replay_file = args.output.with_suffix(".grasps.json")
+                replay_file.write_text(json.dumps(dict(
+                    data_file=str(Path(args.data_file).resolve()), split=args.split, seed=args.seed,
+                    hammer_head_extra_mass=args.hammer_head_extra_mass,
+                    grasps=[{key: item[key] for key in fields} for item in decisions]), indent=2) + "\n")
+                print(replay_file)
     finally:
         env.close()
 

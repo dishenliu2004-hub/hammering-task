@@ -50,8 +50,8 @@
       <freejoint name="hammer_free"/>
       <inertial pos="-0.1034827 -0.000000127 0.0027360217"
                 quat="0 0 0.707106781186548 0.707106781186548"
-                mass="0.5670844"
-                diaginertia="0.00035758835 0.004693563 0.0049848026"/>
+                mass="0.2835422"
+                diaginertia="0.000178794175 0.0023467815 0.0024924013"/>
       <geom name="handle_core_visual" class="hammer_visual"
             mesh="hammer_handle" material="hammer_material"/>
       <geom name="handle_visual" class="hammer_visual"

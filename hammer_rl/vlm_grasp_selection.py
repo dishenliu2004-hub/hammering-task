@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
+from openai import APIConnectionError
 import yaml
 
 from generation.grasp_hammer import candidate_to_mount
@@ -22,11 +23,14 @@ from vlm_reward.rgbd_context import rgbd_inputs
 ROOT = Path(__file__).resolve().parents[1]
 RETRIEVE_PRIORS_PROMPT = (ROOT / "vlm_prior_dataset/prompts/retrieve_priors.md").read_text(encoding="utf-8").strip()
 
-PROMPT = f"""你是本项目 OmniPicker 夹爪的锤子抓姿调整器。
-先读取唯一一张初始深度伪彩图、depth_camera 相机标定和 anygrasp_candidates 中的最高分抓姿，
-再读取指定训练权重对该抓姿施加局部残差后得到的 policy_mount_pose_world。
-综合这两个位姿和 retrieved_priors 中的先验知识，调整位置、旋转、宽度或深度，得到适合抓住锤柄、
-稳定抬升并完成固定三次敲击轨迹的完整抓姿。场景判断依据相机视野内的深度信息。
+PROMPT = f"""你是本项目 OmniPicker 夹爪的锤子抓姿生成器。
+按以下三步生成适合抓住锤柄、稳定抬升并完成固定三次敲击轨迹的完整抓姿：
+1. 场景理解：直接读取唯一一张初始深度伪彩图，结合 depth_camera 相机标定恢复相机视野内的三维场景，
+辨识锤柄、锤头、支架和台面的位置、摆放状态与周围净空；场景判断只依据深度信息。
+2. 抓姿知识学习：读取 anygrasp_candidates 中 AnyGrasp 预生成的全部抓姿，归纳它们在本场景中的
+位置分布、接近与开口方向、宽度、深度和评分规律，作为抓姿生成的几何知识，而非仅从中挑选。
+3. 先验融合生成：结合 retrieved_priors 中的先验知识，在学到的抓姿规律上生成最终完整抓姿，
+结果可以不同于任何单个候选。
 anygrasp_candidates 的 fields 是共用表头，rows 每行按 fields 顺序提供一个候选的全部字段值。
 candidate_id 使用该列中的全局编号，不是 rows 行号；输入浮点数采用六位有效数字。
 所有位置、宽度和深度单位为米。深度色标、无效值和分辨率见 depth_camera。
@@ -35,23 +39,19 @@ candidate_id 使用该列中的全局编号，不是 rows 行号；输入浮点�
 p_world=R_camera*p_camera+camera_pos；R_camera 来自 wxyz 顺序的 camera_quat，
 已经是光学相机到世界的旋转，不再翻转坐标轴。
 输入与输出的 AnyGrasp translations、rotations 均沿用同一个世界坐标系。
-translations 是 AnyGrasp 原始平移参考点，rotations 是右手正交旋转矩阵，
-列 0 是接近方向，列 1 是开口方向，列 2 是两者的叉积。
-候选 mount_pose_world 是世界坐标下的夹爪基座目标位姿，局部 +Z 为接近轴；
-policy_mount_pose_world 采用同一世界坐标、米和 xyzw 四元数，表示权重修正后的夹爪基座位姿，
-开度沿用最高分候选；它不是 AnyGrasp 原始平移参考点，也不是局部残差。
-最终输出将直接执行，不再由训练权重追加修正。
+translations 是 AnyGrasp 原始平移参考点（非抓取中心）；rotations 是按行排列的 3x3 右手正交旋转矩阵（det=1），
+列 0 是接近方向，列 1 是开口闭合方向，列 2 是两者的叉积（第 i 行为各列第 i 分量）。
+候选 mount_pose_world 是世界坐标下的夹爪基座目标位姿，局部 +Z 为接近轴，位姿四元数采用 xyzw。
+最终输出将直接执行。
 mount_pose_tool、planned_grasp_center_tool_m、approach_axis_tool、closing_axis_tool
-仍是工具局部坐标下的辅助信息，位姿四元数采用 xyzw，不得将局部坐标直接当作世界坐标输出。
-planned_grasp_center_tool_m 是计划中心而非实测接触点；grasp_region_s 从功能端到自由端。
-候选的局部残差字段描述原候选，不限制本次调整。
-两个输入 mount 位姿和候选计划中心已包含 depths 及额外 0.03 米深入量；
-返回的 depths 仅为调整后的 AnyGrasp 原始深度，不预加这 0.03 米。
-执行端会统一完成开度标定、TCP 到基座转换，并且只叠加一次额外深入量。
-结合深度图中的锤柄、支架空间、接近及闭合方向、持握稳定性和敲击需求判断。
+仍是工具局部坐标下的辅助信息（原点在可抓段中点，+X 指向自由端，+Z 指向敲击载荷方向），位姿四元数采用 xyzw，不得将局部坐标直接当作世界坐标输出。
+planned_grasp_center_tool_m 是计划中心而非实测接触点；grasp_region_s 从功能端(0)到自由端(1)。
+候选的局部残差字段恒为零占位，不限制本次生成。
+候选的 mount 位姿和计划中心已包含 depths 及额外 0.03 米深入量，即世界系计划抓取中心为 translations+(depths+0.03)*列0；
+返回的 depths 仅为生成的 AnyGrasp 原始深度，不预加这 0.03 米；widths 须在 [0.015, 0.1] 米标定范围内。
+执行端会统一完成开度标定、TCP 到基座转换并只叠加一次额外深入量，随后从沿 -列0 后退 0.10 米的预抓位直线进给闭合，再沿世界 +Z 上抬 0.15 米进入挥击。
 {RETRIEVE_PRIORS_PROMPT}
-返回来源 candidate_id、最终绝对抓姿 translations、rotations、widths、depths，
-以及不超过40字符的中文短句 reason，仅说明主要选择或调整依据，不逐候选比较或展开推导。
+返回与最终抓姿最接近的参考候选 candidate_id、最终绝对抓姿 translations、rotations、widths、depths。
 返回的浮点数最多保留4位小数，去掉多余尾零；candidate_id 保持整数。
 只输出单行紧凑 JSON，不添加说明文字或 Markdown。
 """
@@ -78,7 +78,7 @@ def scene_context(bank, scene_id, model, profile, gripper, depth_offset=0.0):
                      for name in profile["support_frame"]["model_geoms"]]))
     candidates = []
     start, end = bank["offsets"][scene_id:scene_id + 2]
-    for candidate_id in [int(start + bank["scores"][start:end].argmax())]:
+    for candidate_id in range(start, end):
         raw = {key: bank[key][candidate_id].tolist()
                for key in ("translations", "rotations", "depths", "widths", "scores")}
         mount_position = bank["hammer_pos"][scene_id] + body_rotation.apply(bank["local_pos"][candidate_id])
@@ -125,7 +125,7 @@ def prepare_scene(bank, scene_id, model, profile, gripper, data_file, scene_file
     return scene_context(bank, scene_id, model, profile, gripper, depth_offset), visual, images[1:]
 
 
-def grasp_request(context, visual, policy_mount_pose_world, priors=None):
+def grasp_request(context, visual, priors):
     candidates = context["anygrasp_candidates"]
     fields = list(candidates[0])
     depth_camera = {key: visual[key] for key in (
@@ -133,18 +133,15 @@ def grasp_request(context, visual, policy_mount_pose_world, priors=None):
         "camera_quaternion_order", "camera_frame", "depth_unit", "depth_invalid", "depth_visualization")}
     request = _round_numbers(dict(anygrasp_candidates=dict(
         fields=fields, rows=[[item[key] for key in fields] for item in candidates]),
-        depth_camera=depth_camera, policy_mount_pose_world=policy_mount_pose_world,
+        depth_camera=depth_camera, retrieved_priors=priors,
         candidate_extra_depth_m=context["candidate_extra_depth_m"]))
-    if priors is not None:
-        request["retrieved_priors"] = _round_numbers(priors)
     schema = object_schema(candidate_id=dict(type="integer", enum=[item["candidate_id"] for item in candidates]),
-                           translations=VECTOR, rotations=array_schema(VECTOR, 3), widths=NUMBER, depths=NUMBER,
-                           reason=dict(type="string", maxLength=40))
+                           translations=VECTOR, rotations=array_schema(VECTOR, 3), widths=NUMBER, depths=NUMBER)
     return request, schema
 
 
 def grasp_decision(scene_id, candidates, result, response_id, priors, extra_depth):
-    candidate = candidates[0]
+    candidate = next(item for item in candidates if item["candidate_id"] == result["candidate_id"])
     final_grasp = {key: np.asarray([result[key]]) for key in ("translations", "rotations", "widths", "depths")}
     execution_pose = candidate_to_mount(final_grasp, 0, extra_depth=extra_depth)
     return dict(scene_id=scene_id, **result, candidate_index=candidate["candidate_index"],
@@ -153,9 +150,9 @@ def grasp_decision(scene_id, candidates, result, response_id, priors, extra_dept
                 action=[0.0] * 6, response_id=response_id, retrieved_priors=priors)
 
 
-def generate_grasps(data_file, scenes, model, knowledge, config_file, policy_grasps, *,
+def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
                     concurrency=4, extra_depth=0.03):
-    """融合最高分抓姿、权重抓姿和先验，临时场景文件随调用清理。"""
+    """根据深度图、全部候选和先验生成抓姿。"""
     with np.load(data_file) as source:
         bank = dict(source)
     config = yaml.safe_load(config_file.read_text())
@@ -172,15 +169,22 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, policy_gra
             context, visual, images = prepare_scene(
                 bank, scene_id, model, profile, gripper, data_file, scene_file, depth_offset)
             priors = retrieve_priors(knowledge)["retrieved_priors"]
-            request, schema = grasp_request(context, visual, policy_grasps[scene_id], priors)
-            future = pool.submit(design, config, prompt, request, images, schema=schema, name="grasp_selection")
+            request, schema = grasp_request(context, visual, priors)
+            future = pool.submit(design, config, prompt, request, images,
+                                 schema=schema, name="grasp_selection", request_retries=2)
             pending[future] = (scene_id, context["anygrasp_candidates"], priors)
         for future in as_completed(pending):
             scene_id, candidates, priors = pending[future]
-            result, response_id = future.result()
+            try:
+                result, response_id = future.result()
+            except APIConnectionError as exc:
+                raise RuntimeError(
+                    f"场景 {scene_id} 的 VLM 请求重试后仍无法连接（模型 {config['model']}）。"
+                    "请检查 OPENAI_BASE_URL 和代理配置。"
+                ) from exc
             decisions[scene_id] = grasp_decision(
                 scene_id, candidates, result, response_id, priors, extra_depth)
-            print(f"vlm_prior: scene={scene_id}, candidate={result['candidate_id']}, reason={result['reason']}",
+            print(f"vlm_prior: scene={scene_id}, candidate={result['candidate_id']}",
                   flush=True)
     return [decisions[scene_id] for scene_id in scenes]
 

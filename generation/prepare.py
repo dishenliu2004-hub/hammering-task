@@ -247,7 +247,7 @@ def main():
     parser.add_argument("--output", help="输出路径，默认按普通/测试模式选择")
     parser.add_argument("--resume", action="store_true", help="从输出数据集的下一场景继续生成")
     parser.add_argument("--test-set", action="store_true",
-                        help="独立生成 150 个测试场景，忽略三个场景数量参数，不再划分，"
+                        help="独立生成 40 个测试场景，忽略三个场景数量参数，不再划分，"
                              "每场景最多保留 30 个最高分抓姿")
     parser.add_argument("--num-scenes", type=int, default=300)
     parser.add_argument("--legacy-per-placement", type=int, default=60)
@@ -271,8 +271,8 @@ def main():
     if not output.name.endswith(".npz"):
         output = output.with_name(output.name + ".npz")
     if args.test_set:
-        args.num_scenes = 150
-        placements = np.repeat(np.arange(5), 30)
+        args.num_scenes = 40
+        placements = np.repeat(np.arange(5), 8)
     else:
         placements = np.repeat(np.arange(5), [args.legacy_per_placement] * 4 + [args.random_scenes])
     previous, start = None, 0

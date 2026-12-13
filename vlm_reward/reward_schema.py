@@ -43,8 +43,8 @@ def reflection_schema():
     return _recipe_schema(
         evaluation={
             "type": "object", "additionalProperties": False,
-            "required": ["bionic", "task"],
-            "properties": {name: {"type": "string", "maxLength": 1200} for name in ("bionic", "task")},
+            "required": ["task"],
+            "properties": {"task": {"type": "string", "maxLength": 1200}},
         },
         update_reward={"type": "boolean"},
     )
