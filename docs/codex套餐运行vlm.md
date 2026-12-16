@@ -16,7 +16,7 @@
 
 ---
 
-# 绝对红线（不可违反）
+# 绝对红线（不可违反5
 1. **严格的文件读取白名单（严禁偷看）**：
    - 启动时，**只允许先读取** `/home/ubuntu20/CodeMujoco/hammering-task/docs/VLM引导的RSI训练.md`，以及该文档链接的配置与提示词文件。另外允许读取文档未链接、但实际会拼入系统提示词的 `vlm_reward/prompts/gripper_characteristics.md`（奖励设计）与 `vlm_prior_dataset/prompts/reconcile_priors.md`（知识提炼）。
    - VLM 输出字段以提示词模板和 `schema` 为准；说明文档中“判断主要承力关节、确定人手与夹爪对应”的描述与现行提示词不符，现行流程不做人手与夹爪的关节映射。

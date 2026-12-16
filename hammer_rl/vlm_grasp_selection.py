@@ -11,26 +11,42 @@ import yaml
 
 from generation.grasp_hammer import candidate_to_mount
 from generation.prepare import export_scene_context
-from mapping.omnipicker_adapter import home_gripper_reference, load_gripper_home
+from mapping.omnipicker_adapter import gripper_description, home_gripper_reference, load_gripper_home
 from vlm_prior_dataset.adapters.hammer import _model_geometry, _rotation, _tool_frame
 from vlm_prior_dataset.extract import _round_numbers
 from vlm_prior_dataset.features import NORMALIZED_GEOMETRY, extract_features, pose, relative_pose
 from vlm_prior_dataset.retrieve import retrieve_priors
 from vlm_prior_dataset.schema import NUMBER, VECTOR, array_schema, object_schema
 from vlm_reward.api_client import design
-from vlm_reward.rgbd_context import rgbd_inputs
+from vlm_reward.rgbd_context import hand_image_inputs, rgbd_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 RETRIEVE_PRIORS_PROMPT = (ROOT / "vlm_prior_dataset/prompts/retrieve_priors.md").read_text(encoding="utf-8").strip()
+GRIPPER_PROMPT = (ROOT / "vlm_reward/prompts/gripper_characteristics.md").read_text(encoding="utf-8").strip()
 
 PROMPT = f"""你是本项目 OmniPicker 夹爪的锤子抓姿生成器。
-按以下三步生成适合抓住锤柄、稳定抬升并完成固定三次敲击轨迹的完整抓姿：
-1. 场景理解：直接读取唯一一张初始深度伪彩图，结合 depth_camera 相机标定恢复相机视野内的三维场景，
+按以下四步生成适合抓住锤柄、稳定抬升并完成固定三次敲击轨迹的完整抓姿：
+1. 场景理解：读取第一张图像（初始深度伪彩图），结合 depth_camera 相机标定恢复相机视野内的三维场景，
 辨识锤柄、锤头、支架和台面的位置、摆放状态与周围净空；场景判断只依据深度信息。
-2. 抓姿知识学习：读取 anygrasp_candidates 中 AnyGrasp 预生成的全部抓姿，归纳它们在本场景中的
+2. 夹爪特性理解：读取第二张图像（OmniPicker 夹爪连杆与关节结构图，home 张开姿态）与 auxiliary_info.gripper，
+结合下文“OmniPicker 欠驱动夹爪特性”，理解单执行器对称耦合、被动扭簧与闭环连杆如何决定夹爪闭合与欠驱动包络。
+3. 抓姿知识学习：读取 anygrasp_candidates 中 AnyGrasp 预生成的全部抓姿，归纳它们在本场景中的
 位置分布、接近与开口方向、宽度、深度和评分规律，作为抓姿生成的几何知识，而非仅从中挑选。
-3. 先验融合生成：结合 retrieved_priors 中的先验知识，在学到的抓姿规律上生成最终完整抓姿，
+4. 先验融合生成：结合 retrieved_priors 中的先验知识与夹爪欠驱动特性，在学到的抓姿规律上生成最终完整抓姿，
 结果可以不同于任何单个候选。
+图像按 reference_image_counts 的顺序排列：depth 为初始深度伪彩图，gripper 为夹爪结构图（仅用于理解机构，不是场景观测）。
+auxiliary_info.gripper 来自夹爪 XML 的 home 张开状态：joints 为关节及 home 角度，passive_springs 为被动扭簧，
+equalities 为闭环与耦合约束，actuators 为单执行器及控制范围，keypoints_G_m 按 keypoint_names 给出夹爪基座坐标系 G
+下的关键点（米，+Z 为接近轴，与候选 mount_pose_world 局部 +Z 一致），links 与 loop_links 为关键点连接关系，
+reference_rotation 第 0 列为 G 系闭合方向，home_tcp_offset_G_m 为 home 时两指尖接触点中点，max_aperture_m 为 home 指尖间距。
+夹爪特性与输出的对应：rotations 列 1（开口闭合方向）对应窄指与宽指指尖的对向方向，列 0 为夹爪接近方向；
+widths 决定闭合前的指尖开口；translations 与 depths 沿列 0 共同决定锤柄相对指尖连杆、闭环连杆 NL/WL 与基座前端的深入位置。
+锤柄进入闭环连杆可触及的区域并阻挡其内收时，指尖连杆才会继续内收形成欠驱动包络；锤柄只位于指尖附近时通常只形成指尖捏持。
+是否以及如何利用欠驱动包络、基座支撑与宽窄指差异，由你结合锤柄尺寸、深度图净空、接近与闭合路径的碰撞风险
+以及抬升和挥击中的持锤载荷自主决定。
+
+{GRIPPER_PROMPT}
+
 anygrasp_candidates 的 fields 是共用表头，rows 每行按 fields 顺序提供一个候选的全部字段值。
 candidate_id 使用该列中的全局编号，不是 rows 行号；输入浮点数采用六位有效数字。
 所有位置、宽度和深度单位为米。深度色标、无效值和分辨率见 depth_camera。
@@ -125,7 +141,7 @@ def prepare_scene(bank, scene_id, model, profile, gripper, data_file, scene_file
     return scene_context(bank, scene_id, model, profile, gripper, depth_offset), visual, images[1:]
 
 
-def grasp_request(context, visual, priors):
+def grasp_request(context, visual, priors, gripper_info, gripper_image_count=1):
     candidates = context["anygrasp_candidates"]
     fields = list(candidates[0])
     depth_camera = {key: visual[key] for key in (
@@ -134,7 +150,9 @@ def grasp_request(context, visual, priors):
     request = _round_numbers(dict(anygrasp_candidates=dict(
         fields=fields, rows=[[item[key] for key in fields] for item in candidates]),
         depth_camera=depth_camera, retrieved_priors=priors,
-        candidate_extra_depth_m=context["candidate_extra_depth_m"]))
+        candidate_extra_depth_m=context["candidate_extra_depth_m"],
+        auxiliary_info=dict(gripper=gripper_info),
+        reference_image_counts=dict(depth=1, gripper=gripper_image_count)))
     schema = object_schema(candidate_id=dict(type="integer", enum=[item["candidate_id"] for item in candidates]),
                            translations=VECTOR, rotations=array_schema(VECTOR, 3), widths=NUMBER, depths=NUMBER)
     return request, schema
@@ -161,6 +179,9 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
     profile["gripper_profile"]["candidate_extra_depth_m"] = extra_depth
     prompt = PROMPT.replace("0.03", f"{extra_depth:g}")
     gripper = gripper_geometry(profile)
+    gripper_images = hand_image_inputs(ROOT / "data/gripper_picture")
+    gripper_info = dict(gripper_description(ROOT / profile["gripper_profile"]["model_xml"]),
+                        max_aperture_m=gripper["max_aperture_m"])
     decisions = {}
     with TemporaryDirectory(prefix="hammer_vlm_") as temporary, ThreadPoolExecutor(max_workers=concurrency) as pool:
         pending = {}
@@ -169,8 +190,8 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
             context, visual, images = prepare_scene(
                 bank, scene_id, model, profile, gripper, data_file, scene_file, depth_offset)
             priors = retrieve_priors(knowledge)["retrieved_priors"]
-            request, schema = grasp_request(context, visual, priors)
-            future = pool.submit(design, config, prompt, request, images,
+            request, schema = grasp_request(context, visual, priors, gripper_info, len(gripper_images))
+            future = pool.submit(design, config, prompt, request, images + gripper_images,
                                  schema=schema, name="grasp_selection", request_retries=2)
             pending[future] = (scene_id, context["anygrasp_candidates"], priors)
         for future in as_completed(pending):

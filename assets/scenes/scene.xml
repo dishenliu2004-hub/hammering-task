@@ -15,7 +15,7 @@
         <model name="support" file="L_support.xml" />
         <model name="camera" file="../camera/realsense_d435i/d435i.xml" />
         <model name="gripper" file="../grippers/omnipicker/ominipicker.xml" />
-        <model name="hammer" file="../hammer/hammer.xml" />
+        <model name="hammer" file="../hammer-1/hammer.xml" />
     </asset>
 
     <worldbody>

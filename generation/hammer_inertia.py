@@ -5,7 +5,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-HAMMER_ASSETS = Path(__file__).resolve().parents[1] / "assets/hammer"
+HAMMER_ASSETS = Path(__file__).resolve().parents[1] / "assets/hammer-1"
 
 
 def add_head_mass(spec: mujoco.MjSpec, extra_mass: float) -> None:

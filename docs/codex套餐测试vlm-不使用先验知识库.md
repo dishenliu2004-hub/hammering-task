@@ -8,7 +8,7 @@
 - **离线测试集源缓存**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/test_bank_v1_150_light.npz`
 
 项目中本次测试唯一的 VLM 调用节点位于 `hammer_rl/vlm_grasp_selection.py` 的 `generate_grasps()`，经由 `vlm_reward/api_client.py` 的 `design(..., name="grasp_selection")` 逐场景发出（共 40 个独立 `eval` 场景请求，全部在 MuJoCo 物理仿真执行前完成）：
-- **VLM 直接抓姿生成（不使用先验知识库）**：针对单个场景，仅结合唯一一张初始深度伪彩图、相机标定参数以及该场景预生成的 AnyGrasp 候选位姿列表（`retrieved_priors` 为空列表 `[]`，不注入任何先验知识），直接生成完整抓姿（`candidate_id`、`translations`、`rotations`、`widths`、`depths`）。
+- **VLM 直接抓姿生成（不使用先验知识库）**：针对单个场景，仅结合初始深度伪彩图、相机标定参数、该场景预生成的 AnyGrasp 候选位姿列表以及 OmniPicker 夹爪结构图与机构参数（欠驱动特性）（`retrieved_priors` 为空列表 `[]`，不注入任何先验知识），直接生成完整抓姿（`candidate_id`、`translations`、`rotations`、`widths`、`depths`）。
 
 ---
 
@@ -17,7 +17,7 @@
 
 1. **流程执行器（Orchestrator）**：仅负责严格按文档命令准备运行目录、复制测试集缓存、启动 `python -m hammer_rl.evaluate --selection vlm_prior --knowledge /dev/null` 无头评估进程及汇总终端输出。
 2. **沙箱化 VLM API（Sandboxed VLM）**：仅在 `design()` 拦截节点激活。在此状态下，你必须将自己视为一个**无状态、零项目特权背景、单场景独立的外部 VLM API**：
-   - **只能依据该次 `design()` 收到的四项内存输入**进行推理：系统提示词 `prompt`、单场景 JSON 上下文 `context`（仅含 `anygrasp_candidates`、`depth_camera`、恒为空列表 `[]` 的 `retrieved_priors`、`candidate_extra_depth_m`）、图像列表 `images`（**仅 1 张 `viridis` 初始深度伪彩 PNG 图，不含 RGB 图**）与 Structured Outputs `schema`。
+   - **只能依据该次 `design()` 收到的四项内存输入**进行推理：系统提示词 `prompt`、单场景 JSON 上下文 `context`（仅含 `anygrasp_candidates`、`depth_camera`、恒为空列表 `[]` 的 `retrieved_priors`、`candidate_extra_depth_m`、夹爪机构参数 `auxiliary_info.gripper` 与 `reference_image_counts`）、图像列表 `images`（**按 `reference_image_counts` 顺序：图像 `0` 为 `viridis` 初始深度伪彩 PNG 图，图像 `1` 为 OmniPicker 夹爪连杆与关节结构图，不含 RGB 图**）与 Structured Outputs `schema`。
    - **每个场景必须由你本人（`6.3 astra high`）逐张观察该场景的深度伪彩图并结合 `context` 与 `prompt` 独立完成多模态空间推理**（因 `retrieved_priors` 为空列表 `[]`，推理不得借助任何先验知识库条目），输出严格符合 `schema` 的单行紧凑 JSON 对象；40 个场景之间保持无状态隔离。
 
 ---
@@ -37,7 +37,7 @@
 
 2. **严禁编写启发式/规则脚本代替 VLM 推理（严禁伪造推理）**：
    - 绝对禁止编写任何自动选点脚本、几何规则求解器、固定残差偏移脚本或直接复刻 AnyGrasp 最高分候选的批处理程序来自动回复 `CODEX_VLM_SOCKET`。
-   - 全部 40 个场景必须逐场景将 `design()` 传入的深度伪彩图解码查看（允许将套接字返回的图像 `0` 解码到独立的临时 PNG 文件供自身视觉工具查看，但严禁访问 Python 生成的 `/tmp/hammer_vlm_*` 目录），由你在沙箱 VLM 角色下仅基于深度图净空、相机内参外参及全部候选分布（不使用任何先验知识）独立推理生成抓姿（注意：返回的 `rotations` 须满足世界坐标系右手正交旋转矩阵，返回的 `depths` 为 AnyGrasp 原始深度，**不预加** `0.03` 米额外深入量）。
+   - 全部 40 个场景必须逐场景将 `design()` 传入的深度伪彩图解码查看（允许将套接字返回的图像 `0`（深度伪彩图）与图像 `1`（夹爪结构图）解码到独立的临时 PNG 文件供自身视觉工具查看，但严禁访问 Python 生成的 `/tmp/hammer_vlm_*` 目录），由你在沙箱 VLM 角色下仅基于深度图净空、相机内参外参、全部候选分布及夹爪欠驱动特性（不使用任何先验知识）独立推理生成抓姿（注意：返回的 `rotations` 须满足世界坐标系右手正交旋转矩阵，返回的 `depths` 为 AnyGrasp 原始深度，**不预加** `0.03` 米额外深入量）。
 
 3. **严格锁定运行命令、参数与输出路径（严禁篡改或多次重跑调优）**：
    - 严格按照文档中 `--selection vlm_prior` 段落的命令结构运行（仅将文档示例命令中的测试集文件名 `test_bank_v1_25_top10.npz` 替换为本提示词指定的 `test_bank_v1_150_light.npz`，并将 `--knowledge` 参数替换为 `/dev/null` 以禁用先验知识库，其余目录命名与参数一律保持文档原样）：
@@ -68,8 +68,8 @@
 ### 阶段 1：逐场景沙箱 VLM 推理与离线仿真评估
 1. **【执行器模式】** 按文档命令创建 `$vlm_test_dir`、复制离线测试集缓存，并通过 `CODEX_VLM_SOCKET` 启动 `python -m hammer_rl.evaluate --selection vlm_prior --knowledge /dev/null ...`。
 2. **【沙箱 VLM API 模式】** 依次响应全部 40 个测试场景的 `design()` 请求：
-   - 每次仅读取当前请求在套接字中提供的 `prompt`、`context`、`schema` 与单张深度伪彩图 `0`；
-   - 基于 `6.3 astra high` 逐场景独立看图，仅结合相机标定与候选分布推理（不使用任何先验知识，`retrieved_priors` 为 `[]`），提交符合 `schema` 的单行 JSON 抓姿，交由原 Python 流程完成 `jsonschema` 校验与 `candidate_to_mount` 执行位姿转换。
+   - 每次仅读取当前请求在套接字中提供的 `prompt`、`context`、`schema` 、深度伪彩图 `0` 与夹爪结构图 `1`（夹爪欠驱动特性只依据系统提示词、`auxiliary_info.gripper` 与图像 `1` 理解，不得读取夹爪 XML）；
+   - 基于 `6.3 astra high` 逐场景独立看图，仅结合相机标定、候选分布与夹爪欠驱动特性推理（不使用任何先验知识，`retrieved_priors` 为 `[]`），提交符合 `schema` 的单行 JSON 抓姿，交由原 Python 流程完成 `jsonschema` 校验与 `candidate_to_mount` 执行位姿转换。
 3. **【执行器模式】** 待 40 个场景抓姿全部返回后，由 `hammer_rl.evaluate` 自动完成无头 MuJoCo 锤击仿真并落盘结果文件。
 
 ### 阶段 2：测试完成合规审计报告

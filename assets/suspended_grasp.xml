@@ -2,7 +2,7 @@
   <option timestep="0.002" integrator="implicitfast"/>
   <asset>
     <model name="gripper" file="grippers/omnipicker/ominipicker.xml"/>
-    <model name="hammer" file="hammer/hammer.xml"/>
+    <model name="hammer" file="hammer-1/hammer.xml"/>
   </asset>
   <worldbody>
     <light pos="0 -0.5 1" dir="0 0.5 -1" diffuse="0.65 0.65 0.65"/>

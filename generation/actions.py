@@ -82,8 +82,8 @@ def sampled_progress(substep, duration, substeps, quintic=False):
 
 @dataclass(kw_only=True)
 class GraspResidualActionCfg(ActionTermCfg):
-    position_scale: float = 0.10
-    rotation_scale: float = math.pi / 5
+    position_scale: float = 0.20
+    rotation_scale: float = math.pi / 4
     unload_time: float = 0.5
     recover_time: float = 0.5
 
