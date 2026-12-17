@@ -7,15 +7,26 @@ from pathlib import Path
 from .schema import PRIOR_SCHEMA
 
 
-def retrieve_priors(knowledge_file):
-    """兼容旧五字段知识，不向下游传递内部管理字段。"""
-    priors = []
+def prior_content(prior):
+    return {key: prior[key] for key in PRIOR_SCHEMA["properties"] if key in prior}
+
+
+def read_priors(knowledge_file):
+    """按类别展开集合，兼容旧版逐条记录。"""
     with Path(knowledge_file).open() as stream:
         for line in stream:
-            prior = json.loads(line)
-            if prior.get("status", "active") == "active":
-                priors.append({key: prior[key] for key in PRIOR_SCHEMA["properties"] if key in prior})
-    return dict(retrieved_priors=priors)
+            row = json.loads(line)
+            if "knowledge" in row:
+                for item in row["knowledge"]:
+                    yield dict(observed_pattern=row["observed_pattern"], **item)
+            else:
+                yield row
+
+
+def retrieve_priors(knowledge_file):
+    """仅返回有效知识的内容，保持下游列表接口。"""
+    return dict(retrieved_priors=[prior_content(prior) for prior in read_priors(knowledge_file)
+                                 if prior.get("status", "active") == "active"])
 
 
 def main():

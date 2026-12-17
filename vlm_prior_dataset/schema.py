@@ -1,7 +1,7 @@
 """数据字段契约和 Responses Structured Outputs；不增加运行时校验层。"""
 
 SCHEMA_VERSION = "2.0"
-PRIOR_SCHEMA_VERSION = "3.0"
+PRIOR_SCHEMA_VERSION = "4.0"
 
 
 def object_schema(**properties):
@@ -68,22 +68,29 @@ EPISODE_SCHEMA = object_schema(
 )
 
 
+OBSERVED_PATTERNS = [
+    "scene_suitability", "exposed_region", "approach_path", "grip_position", "section_center",
+    "closure_orientation", "closure_span", "enclosure_depth", "palm_support", "lift_clearance",
+    "transport_hold", "swing_retention", "rotational_stability", "impact_alignment",
+    "recoil_retention", "terminal_retention", "strike_quality",
+]
+
 PRIOR_SCHEMA = object_schema(
-    knowledge_level=dict(type="string", enum=["tool_instance", "tool_family", "shared_geometry"]),
-    observed_pattern=STRING,
+    observed_pattern=dict(type="string", enum=OBSERVED_PATTERNS),
     grasp_strategy=STRING,
     target_metrics=array_schema(STRING),
     applicability=array_schema(STRING),
     limitations=array_schema(STRING),
     confidence=dict(type="string", enum=["low", "medium", "high"]),
-    supporting_scene_ids=array_schema(INTEGER),
-    counterexample_scene_ids=array_schema(INTEGER),
 )
 
 
-def extraction_schema(scene_ids, prior_max_items=12, expected_scene_count=300):
+def extraction_schema(scene_ids, prior_max_items=20, expected_scene_count=300):
     """同一请求完成全部场景评价、新知识提炼和历史知识协调。"""
-    prior = object_schema(proposal_id=STRING, **PRIOR_SCHEMA["properties"])
+    # 场景证据仅参与本轮判读。
+    review = object_schema(**PRIOR_SCHEMA["properties"], supporting_scene_ids=array_schema(INTEGER),
+                           counterexample_scene_ids=array_schema(INTEGER))
+    prior = object_schema(proposal_id=STRING, **review["properties"])
     assessment = object_schema(
         scene_id=dict(type="integer", enum=scene_ids),
         placement_suitability=dict(type="string", enum=["good", "conditional", "poor"]),
@@ -95,7 +102,7 @@ def extraction_schema(scene_ids, prior_max_items=12, expected_scene_count=300):
         proposal_id=STRING,
         decision=dict(type="string", enum=["add", "update", "merge", "retain", "conflict", "supersede"]),
         target_knowledge_ids=array_schema(STRING), rationale=STRING,
-        updated_prior=dict(anyOf=[PRIOR_SCHEMA, {"type": "null"}]))
+        updated_prior=dict(anyOf=[review, {"type": "null"}]))
     return object_schema(
         priors=dict(type="array", maxItems=prior_max_items, items=prior),
         knowledge_actions=dict(type="array", maxItems=prior_max_items, items=action),

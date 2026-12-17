@@ -14,7 +14,7 @@
 
 ## 按阶段对比证据
 
-优先看 dataset_statistics.stage_counts 和逐场景事实。各组有重叠，行内 n 是分母。failure_stages 是旧版互斥摘要，会优先按闭合快照归类，不可用来推断实际中止时刻。
+结合 dataset_statistics 与逐场景事实，按下列阶段分别比较。各组有重叠，行内 n 是分母。failure_stages 是旧版互斥摘要，会优先按闭合快照归类，不可用来推断实际中止时刻。
 
 1. capture 是闭合末帧有接触的指侧比例，0、0.5、1 均需追踪实际 lift_success。对比双侧接触却未离台、闭合接触不全却成功抬升的情况。lift_height 是工具实际上升量，lift_success 还要求双侧有效接触。seat_closure、seat_lift、seat_before_swing 分别指三个阶段末短窗口内的基座前端贴靠，缺失表示未知。贴靠不能单独证明完整包络。
 2. 只在有效抬升组比较转运。hold_fraction 只覆盖抬升后到挥击前。translation_drift_m、rotation_drift_rad 是挥击前快照，不能还原逐击滑移。wrap、stability 等是评分。先看 grasp_before_swing 再分析动态结果，不把早期失败的零命中归为击面失准。
@@ -23,32 +23,36 @@
 
 ## 一条先验只回答一个抓前问题
 
-按下表检查有无支持与反例。subtask 取决于要做的主要选择，同一指标可以支持多个不同问题。表中为待验证的问题，不预设优选方向，不强制每项产出或凑满条数。优先提炼能解释相似候选在后续阶段表现不同的规律。
+按下表检查支持与反例。每条提案的 observed_pattern 只填一个类别名。同类可有多条方向一致、条件或作用互补的知识，每条单独提案。每轮共最多 20 条，含旧知识拆分，不按类别分配名额。无充分证据的类可留空。
 
-| subtask | 应对比的抓前选择 | 离线核查依据 |
+| observed_pattern | 应对比的抓前选择 | 离线核查依据 |
 |---|---|---|
+| scene_suitability | 物体与支撑面何处接触、何处悬空或有间隙？适于抵抗重心偏置与冲击的握持区能否形成包络并独立承载？ | 初始接触与间隙线索、支撑几何、离台与连续持握反例 |
 | exposed_region | 哪些直段真正外露，哪些看得见却没有背侧余量？ | RGB-D、支撑相对位姿、遮挡与反例 |
 | approach_path | 从哪侧、哪个倾角能让张开双指和掌根走完整段进路？ | 预抓与终点、接近轴、支架及台面，不能凭失败断言碰撞 |
 | grip_position | 沿柄选哪一截，才能同时保留两指指宽及重端力矩余量？ | 未截断投影、接近线最近截面、两端余量与抬升后保持 |
 | section_center | 接近线相对截面偏向哪边，需怎样横向回中？ | 中心、接近轴、capture、lift_success |
-| closure_span | 闭合轴与开度能否让两指横跨截面，错位后低指是否受阻？ | 原开度、闭合轴、有效横跨量与双侧捕获 |
-| enclosure_depth | 进给多深能让近侧连杆受阻、远节包入，又不被掌根推出？ | 基座与 TCP 相对截面、各阶段贴靠、wrap |
+| closure_orientation | 闭合方向如何分配两侧接触位置和支撑跨度，错位后低指是否受阻？ | 闭合轴、沿握持段的落点、双侧捕获 |
+| closure_span | 给定闭合方向，开度能否容下局部截面、偏心和进给余量？ | 原开度、有效横跨量与双侧捕获 |
+| enclosure_depth | 进给多深能让近侧连杆受阻、远节绕过截面回勾？ | 基座与 TCP 相对截面、wrap |
+| palm_support | 基座能否从闭合起辅助承载，又不提前推移物体？ | 对比 seat_closure、seat_lift、seat_before_swing 与后续保持 |
 | lift_clearance | 夹爪与工具共同上移能否脱离支撑，离台后有无独立承托？ | lift_height、lift_success、seat_lift 与捕获反例 |
 | transport_hold | 哪种握点或支撑布局能限制转运时的抽滑与俯仰？ | 有效抬升后的保持比例、挥击前漂移与有效持握 |
-| swing_retention | 哪种接近和闭合方向更能抵抗加速、制动时的抽脱和滚转？ | 挥击前有效组的贴靠、drop、命中序列，只能估计风险 |
+| swing_retention | 加速与制动时，哪些接触能限制沿握持段或朝指尖方向的抽脱？ | 挥击前有效组的贴靠、drop、命中序列，只能估计风险 |
+| rotational_stability | 哪种接触跨度与对向支撑能限制绕轴滚转和重端俯仰？ | 闭合方向、基座贴靠、挥击前转角漂移 |
 | impact_alignment | 哪种抓持方向能限制击点偏移与击面法向变化？ | 近似保持条件下的逐击命中，区分持握漏击与掉落 |
-| recoil_retention | 反向载荷由哪侧限位，能否兼顾两次回程和最终卸载？ | recovery_hold、drop、后两击、三击全中却终局失败的反例 |
+| recoil_retention | 冲击反向时由哪侧限位，能否在两次回程中维持握持？ | recovery_hold、drop、后两击 |
+| terminal_retention | 末击卸载后，失去敲击面的反作用力还能否独立持有？ | 三击全中组内对比 task_success 与 drop |
 | strike_quality | 在稳定保持约束下，哪种握点能改善连续三击传力？ | 成功组内每击平均力、冲量、最弱击与一致性 |
 
 ### 写入规则
 
-- 每条包含唯一临时 proposal_id。knowledge_level 仅说明迁移范围，tool_instance 用于具体配置，tool_family 用于偏置重端冲击任务，shared_geometry 用于共通几何。单工具观察不等于跨工具验证。
-- observed_pattern 以【场景适抓判据】【失败归因】【成功机理】之一开头，描述观察关系，把未实测机理写成假设。不要在一条中串联偏心、浅夹、漏击等多个独立问题。
-- applicability 写可见触发条件。pose_check 写一句能在执行前回答的具体检查问题。grasp_strategy 写检查不通过时改哪个量、向何处改、改后复查什么，或满足条件时优先选择哪种几何。用沿柄、横向、沿接近轴、绕轴旋转和开度描述，禁用内部残差符号。不得以“抬起后再检查”“若第二击掉落就调整”等作策略。
-- 例如 section_center 的检查可写“沿进给方向看，柄截面是否偏向开口一侧？”策略可写“横移接近线使其通过截面中部，再核对两指间隙；单纯增加进给深度不能消除侧偏。”示例只说明粒度，不能代替证据。
-- target_metrics 只列相关实测字段或明确评分。limitations 写边界、冲突和不可见间隙。confidence 结合样本、反例与观测能力。仅在输入确实提供标定依据时保留机构数值，不能把成功样本范围当成机构常数。不得输出内部路径、场景坐标、批次统计或固定最优握点。
-- supporting_scene_ids 与 counterexample_scene_ids 只引用本轮真实场景，彼此不交叠。支持失败风险的场景也可作正向证据。无反例可留空。无充分证据可不提案，数量上限遵循 Schema。最终 ID、版本由 Python 生成。
+- 每条包含唯一临时 proposal_id。正文用重心、握持段、敲击面、接触、力矩、支撑面、悬空和间隙等物理概念，不写具体工具、场景名称、编号、坐标、批次阈值或内部残差。未实测机理仅作风险假设。
+- applicability 简述可见条件。grasp_strategy 用一至两句写清抓前检查和选择，必要时指出调整方向与复查项。禁止抓后调整、重抓或改变摆放。
+- scene_suitability 判断当前接触状态是否允许稳定抓取并完成动态任务。比较最稳定的握持区与可进入、可回勾区域是否重合，区分外露和可包络。例：“若仅远离重心的一端悬空，需有足够的接触跨度抵抗翻转，否则连续冲击时持握风险高。”具体可抓区间归 exposed_region。
+- target_metrics 只列相关实测字段或明确评分。limitations 简述适用边界或不可见间隙。confidence 结合样本、反例与观测能力。
+- supporting_scene_ids 与 counterexample_scene_ids 只用于本轮判读，引用本轮真实场景且彼此不交叠。支持失败风险的场景也可作正向证据。无反例可留空。
 
 ## 独立逐场景评价
 
-对 scene_ids 中每个真实编号恰好输出一条 placement_assessments，覆盖 expected_scene_count。先根据初始 RGB-D 与支撑几何评估 placement_suitability（good / conditional / poor）。再单独针对 planned_top_candidate 的握点、方向、开度、预抓通道与动态承载条件评估 top_candidate_feasibility（feasible / conditional / infeasible）。不可用 Actor 结果代替原候选评价。分别写 placement_reasons 与 candidate_reasons，给出 confidence 和 visual_limitations。
+对 scene_ids 中每个真实编号恰好输出一条 placement_assessments，覆盖 expected_scene_count。先根据初始 RGB-D 与支撑几何，按 scene_suitability 的接触、间隙、包络和动态承载条件评估 placement_suitability（good / conditional / poor），遮挡处的接触状态保留不确定性。再单独针对 planned_top_candidate 的握点、方向、开度、预抓通道与动态承载条件评估 top_candidate_feasibility（feasible / conditional / infeasible）。不可用 Actor 结果代替原候选评价。分别写 placement_reasons 与 candidate_reasons，给出 confidence 和 visual_limitations。

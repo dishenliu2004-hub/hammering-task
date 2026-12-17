@@ -2,11 +2,9 @@
 
 import argparse
 import base64
-from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
-from uuid import uuid4
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
@@ -16,7 +14,8 @@ from vlm_reward.api_client import design
 from vlm_reward.rgbd_context import image_input, rgbd_inputs
 
 from .features import extract_features, placement_statistics, statistics
-from .schema import PRIOR_SCHEMA, PRIOR_SCHEMA_VERSION, extraction_schema
+from .retrieve import prior_content, read_priors
+from .schema import OBSERVED_PATTERNS, PRIOR_SCHEMA_VERSION, extraction_schema
 
 ROOT = Path(__file__).resolve().parent
 
@@ -179,17 +178,15 @@ def _extraction_context(episodes, statistics_result, historical_priors, image_ev
                 mount_pose_tool=grasp["final_pose_tool"], pregrasp_pose_tool=grasp["pregrasp_pose_tool"]),
             features=episode["features"], outcome=episode["outcome"],
             episode_metrics={key: episode["episode_metrics"][key] for key in (
+                "lift_height", "seat_closure", "seat_lift", "seat_before_swing",
                 "hit_count", "mean_force", "peak_force", "impact_impulse", "recovery_hold",
                 "hit_1", "hit_2", "hit_3", "strike_impulse_1", "strike_impulse_2", "strike_impulse_3")},
         ))
-    historical = [{key: prior[key] for key in (
-        "knowledge_id", "revision", "status", *PRIOR_SCHEMA["properties"]) if key in prior}
-        for prior in historical_priors if prior["status"] in ("active", "pending_review")]
     context = _round_numbers(dict(
         expected_scene_count=expected_scene_count, scene_ids=[record["scene_id"] for record in records],
         dataset_statistics=statistics_result, profiles=list(profiles.values()), episodes=records,
-        historical_priors=[prior for prior in historical if prior["status"] == "active"],
-        pending_review_priors=[prior for prior in historical if prior["status"] == "pending_review"],
+        historical_priors=[prior for prior in historical_priors if prior["status"] == "active"],
+        pending_review_priors=[prior for prior in historical_priors if prior["status"] == "pending_review"],
         image_evidence=image_evidence,
         measurement_semantics=dict(
             planning="候选中心、安装位姿、预抓位姿及方向均为规划信息，不是实测接触。",
@@ -203,54 +200,61 @@ def _extraction_context(episodes, statistics_result, historical_priors, image_ev
 
 
 def _read_knowledge(path):
-    priors = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-    for prior in priors:
-        content = {key: prior[key] for key in PRIOR_SCHEMA["properties"] if key in prior}
-        digest = sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
-        prior.setdefault("knowledge_id", "K_" + digest)
-        prior.setdefault("revision", 1)
-        prior.setdefault("status", "active")
+    """旧库的待审内容在主文件，新库的待审内容在冲突文件。编号只在本轮有效。"""
+    priors = []
+    if path.exists():
+        for prior in read_priors(path):
+            status = prior.get("status", "active")
+            if status in ("active", "pending_review"):
+                priors.append(dict(prior_content(prior), status=status))
+    conflicts = path.with_name("knowledge_conflicts.jsonl")
+    if conflicts.exists():
+        for line in conflicts.read_text().splitlines():
+            item = json.loads(line)
+            if "pending_prior" in item:
+                priors.append(dict(item["pending_prior"], status="pending_review", rationale=item["rationale"]))
+    for index, prior in enumerate(priors):
+        prior["knowledge_id"] = f"K_{index}"
     return priors
 
 
 def reconcile_knowledge(priors, result, response_id):
-    """VLM 提供语义决策；Python 分配 ID、推进版本并保留全部变更。"""
+    """按单条知识协调，保留同类互补条目，批次结束后只保存内容快照。"""
     proposals = {item["proposal_id"]: item for item in result["priors"]}
     by_id = {prior["knowledge_id"]: prior for prior in priors}
-    history, conflicts = [], []
+    remaining = by_id.copy()
+    history, additions = [], []
     for action in result["knowledge_actions"]:
         decision = action["decision"]
-        targets = [by_id[key] for key in action["target_knowledge_ids"]]
-        before = [dict(prior) for prior in targets]
+        targets = action["target_knowledge_ids"]
+        before = [prior_content(by_id[key]) for key in targets]
         updated = []
+        if decision in ("update", "merge", "supersede"):
+            for key in targets:
+                del remaining[key]
         if decision != "retain":
-            proposal = action["updated_prior"] or proposals[action["proposal_id"]]
-            content = {key: proposal[key] for key in PRIOR_SCHEMA["properties"]}
-            if decision == "update":
-                prior = targets[0]
-                prior.update(content, revision=prior["revision"] + 1, status="active")
-                updated.append(dict(prior))
+            content = prior_content(action["updated_prior"] or proposals[action["proposal_id"]])
+            updated.append(content)
+            if decision == "conflict":
+                additions.append(dict(content, status="pending_review", rationale=action["rationale"]))
             else:
-                prior = dict(content, knowledge_id="K_" + uuid4().hex[:16], revision=1,
-                             status="pending_review" if decision == "conflict" else "active")
-                priors.append(prior)
-                by_id[prior["knowledge_id"]] = prior
-                updated.append(dict(prior))
-                if decision in ("merge", "supersede"):
-                    for target in targets:
-                        target.update(revision=target["revision"] + 1,
-                                      status="merged" if decision == "merge" else "superseded",
-                                      replaced_by=prior["knowledge_id"])
-                        updated.append(dict(target))
-                if decision == "conflict":
-                    conflicts.append(dict(proposal_id=action["proposal_id"],
-                        target_knowledge_ids=action["target_knowledge_ids"],
-                        pending_knowledge_id=prior["knowledge_id"], rationale=action["rationale"],
-                        response_id=response_id))
-        history.append(dict(operation=decision, proposal_id=action["proposal_id"],
-                            target_knowledge_ids=action["target_knowledge_ids"], rationale=action["rationale"],
+                additions.append(dict(content, status="active"))
+        history.append(dict(operation=decision, rationale=action["rationale"],
                             previous_priors=before, updated_priors=updated, response_id=response_id))
-    return priors, history, conflicts
+
+    groups = {pattern: [] for pattern in OBSERVED_PATTERNS}
+    conflicts = []
+    for prior in [*remaining.values(), *additions]:
+        content = prior_content(prior)
+        if content["observed_pattern"] not in groups:
+            history.append(dict(operation="archive_legacy", previous_priors=[content],
+                                updated_priors=[], response_id=response_id))
+        elif prior["status"] == "pending_review":
+            conflicts.append(dict(pending_prior=content, rationale=prior["rationale"]))
+        else:
+            pattern = content.pop("observed_pattern")
+            groups[pattern].append(content)
+    return [dict(observed_pattern=key, knowledge=items) for key, items in groups.items()], history, conflicts
 
 
 def extract(input_dir, config_file):
@@ -274,13 +278,10 @@ def extract(input_dir, config_file):
     by_scene = {item["scene_id"]: item for item in result["placement_assessments"]}
     assessments = [by_scene[scene_id] for scene_id in scene_ids]
     statistics_result["placement_associations"] = placement_statistics(episodes, assessments)
-    priors, history, conflicts = reconcile_knowledge(historical_priors, result, response_id)
-    conflict_file = input_dir / "knowledge_conflicts.jsonl"
-    previous_conflicts = [json.loads(line) for line in conflict_file.read_text().splitlines()] if conflict_file.exists() else []
-    pending_ids = {prior["knowledge_id"] for prior in priors if prior["status"] == "pending_review"}
-    conflicts = [item for item in previous_conflicts + conflicts if item["pending_knowledge_id"] in pending_ids]
+    groups, history, conflicts = reconcile_knowledge(historical_priors, result, response_id)
+    active_count = sum(len(group["knowledge"]) for group in groups)
     for filename, records, mode in (
-        ("placement_assessments.jsonl", assessments, "w"), ("prior_knowledge.jsonl", priors, "w"),
+        ("placement_assessments.jsonl", assessments, "w"), ("prior_knowledge.jsonl", groups, "w"),
         ("knowledge_history.jsonl", history, "a"), ("knowledge_conflicts.jsonl", conflicts, "w")):
         with (input_dir / filename).open(mode) as stream:
             for record in records:
@@ -293,8 +294,8 @@ def extract(input_dir, config_file):
         episode_count=len(episodes), expected_scene_count=config["expected_scene_count"],
         scene_ids=scene_ids, unique_scene_count=statistics_result["unique_scene_count"],
         unique_tool_count=statistics_result["unique_tool_count"], montage_count=len(images),
-        prior_count=len(priors), active_prior_count=sum(prior["status"] == "active" for prior in priors),
-        pending_review_count=sum(prior["status"] == "pending_review" for prior in priors),
+        prior_count=active_count + len(conflicts), active_prior_count=active_count,
+        pending_review_count=len(conflicts),
         logical_vlm_requests=1, response_id=response_id,
     )
     (input_dir / "knowledge_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")

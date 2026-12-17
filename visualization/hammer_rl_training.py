@@ -51,7 +51,6 @@ def plot_series(axes, values, scale, color, label, smooth):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log-dir", type=Path, required=True, help="单阶段日志目录或完整实验目录")
-    parser.add_argument("--compare-log-dir", type=Path, help="第二组日志目录，用于生成对比图")
     args = parser.parse_args()
 
     plots = [("sgs_allocation", 100.0, "SGS sampling probability (%)",
@@ -63,35 +62,20 @@ def main():
                       {f"Episode_Metrics/source_type_{index}/{name}": source
                        for index, source in SOURCE_TYPES.items()}, True))
     tags = {tag for _, _, _, series, _ in plots for tag in series}
-    runs = [(args.log_dir, load_metrics(args.log_dir, tags))]
-    if args.compare_log_dir:
-        runs.append((args.compare_log_dir, load_metrics(args.compare_log_dir, tags)))
-    suffix = "comparison" if args.compare_log_dir else "per_iteration"
+    metrics = load_metrics(args.log_dir, tags)
 
     for name, scale, label, series, smooth in plots:
-        visible_runs = [(index, directory, metrics) for index, (directory, metrics) in enumerate(runs)
-                        if series.keys() & metrics.keys()]
-        if not visible_runs:
+        if not series.keys() & metrics.keys():
             continue
-        grouped = len(series) > 1
-        columns = len(visible_runs) if grouped else 1
-        figure, panels = plt.subplots(1, columns, squeeze=False, sharey=True, figsize=(6.4 * columns, 4.8))
-        for column, (index, directory, metrics) in enumerate(visible_runs):
-            axes = panels[0, column if grouped else 0]
-            run_label = f"Run {index + 1}: {directory.name}"
-            if grouped and args.compare_log_dir:
-                axes.set_title(run_label)
-            for series_index, (tag, series_label) in enumerate(series.items()):
-                if tag in metrics:
-                    color = f"C{series_index if grouped else index}"
-                    line_label = run_label if args.compare_log_dir and not grouped else series_label
-                    plot_series(axes, metrics[tag], scale, color, line_label, smooth)
-        for axes in panels[0]:
-            axes.set(xlabel="Training iteration", ylabel=label)
-            axes.legend()
+        figure, axes = plt.subplots(figsize=(6.4, 4.8))
+        for series_index, (tag, series_label) in enumerate(series.items()):
+            if tag in metrics:
+                plot_series(axes, metrics[tag], scale, f"C{series_index}", series_label, smooth)
+        axes.set(xlabel="Training iteration", ylabel=label)
+        axes.legend()
         figure.suptitle(label)
         figure.tight_layout()
-        figure.savefig(args.log_dir / f"{name}_{suffix}.png")
+        figure.savefig(args.log_dir / f"{name}_per_iteration.png")
         plt.close(figure)
 
 

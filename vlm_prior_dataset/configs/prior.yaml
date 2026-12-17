@@ -5,4 +5,4 @@ reconcile_prompt: prompts/reconcile_priors.md
 expected_scene_count: 300
 montage_rows: 4
 montage_columns: 4
-prior_max_items: 12
+prior_max_items: 20
