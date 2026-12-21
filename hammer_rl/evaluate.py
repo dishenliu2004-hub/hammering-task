@@ -2,8 +2,10 @@
 
 import argparse
 from contextlib import nullcontext
+from functools import partial
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 
 import mujoco
@@ -79,6 +81,18 @@ def save_feedback(env, wrapper, data, rows, actions, directory):
     (directory / "index.json").write_text(json.dumps(index, indent=2))
 
 
+def _write_grasps(path, args, decisions):
+    fields = ("scene_id", "candidate_id", "translations", "rotations", "widths", "depths", "execution_pose")
+    record = dict(data_file=str(Path(args.data_file).resolve()), split=args.split, seed=args.seed,
+                  hammer_head_extra_mass=args.hammer_head_extra_mass,
+                  grasps=[{key: item[key] for key in fields} for item in decisions])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as directory:
+        pending = Path(directory) / path.name
+        pending.write_text(json.dumps(record, indent=2) + "\n")
+        pending.replace(path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-file", default="weight/hammer_rl/reset_bank_ab_256.npz")
@@ -99,6 +113,7 @@ def main():
     parser.add_argument("--grasp-depth-offset", type=float, default=0.0,
                         help="相对缓存抓姿沿接近方向的深度偏移（米）")
     parser.add_argument("--output", type=Path, help="保存汇总指标的 CSV 或逐场景指标及局部 6 维残差的 NPZ")
+    parser.add_argument("--resume", action="store_true", help="沿用 --output 对应的抓姿记录，继续 VLM 测试")
     parser.add_argument("--replay-grasps", type=Path, help="读取已保存的 VLM 抓姿，可配合 --viewer native 回放")
     parser.add_argument("--feedback-dir", type=Path, help="输出代表性尝试的阶段关键帧和索引")
     args = parser.parse_args()
@@ -112,6 +127,7 @@ def main():
         args.seed = replay["seed"]
         args.hammer_head_extra_mass = replay["hammer_head_extra_mass"]
     output_csv = args.output is not None and args.output.suffix.lower() == ".csv"
+    replay_file = args.output.with_suffix(".grasps.json") if args.output and args.selection == "vlm_prior" else None
     trained_policy = args.selection == "sdk" and args.policy == "trained"
     if args.episodes < 0 or args.num_envs < 1:
         parser.error("episodes 必须非负，num-envs 必须为正")
@@ -146,10 +162,14 @@ def main():
             from .vlm_grasp_selection import generate_grasps, update_candidates
 
             if replay is None:
+                previous = (json.loads(replay_file.read_text())["grasps"]
+                            if args.resume and replay_file is not None and replay_file.exists() else ())
                 decisions = generate_grasps(
                     args.data_file, scenes, env.sim.mj_model, args.knowledge, args.vlm_config,
                     concurrency=args.vlm_concurrency,
-                    extra_depth=0.03 + args.grasp_depth_offset)
+                    extra_depth=0.03 + args.grasp_depth_offset,
+                    previous=previous,
+                    save=partial(_write_grasps, replay_file, args) if replay_file is not None else None)
             pairs = update_candidates(bank, decisions)
         else:
             pairs = list(zip(scenes, env.hammer.best_candidate.cpu().numpy()[scenes].tolist()))
@@ -225,13 +245,9 @@ def main():
                 print(args.output)
             else:
                 np.savez(args.output, residual=torch.cat(residuals).cpu().numpy(), **metrics)
-            if args.selection == "vlm_prior":
-                fields = ("scene_id", "candidate_id", "translations", "rotations", "widths", "depths", "execution_pose")
-                replay_file = args.output.with_suffix(".grasps.json")
-                replay_file.write_text(json.dumps(dict(
-                    data_file=str(Path(args.data_file).resolve()), split=args.split, seed=args.seed,
-                    hammer_head_extra_mass=args.hammer_head_extra_mass,
-                    grasps=[{key: item[key] for key in fields} for item in decisions]), indent=2) + "\n")
+            if replay_file is not None:
+                if replay is not None:
+                    _write_grasps(replay_file, args, decisions)
                 print(replay_file)
     finally:
         env.close()

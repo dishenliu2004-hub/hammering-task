@@ -5,21 +5,23 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-HAMMER_ASSETS = Path(__file__).resolve().parents[1] / "assets/hammer-1"
+ASSETS = Path(__file__).resolve().parents[1] / "assets"
 
 
-def add_head_mass(spec: mujoco.MjSpec, extra_mass: float) -> None:
+def add_head_mass(spec: mujoco.MjSpec, extra_mass: float, hammer_model_id: int = 1) -> None:
     """在当前锤头内部均匀增加 extra_mass 千克，合并到锤子的惯性参数。"""
     if extra_mass == 0:
         return
 
     hammer = spec.body("hammer_Object")
+    # 编译后统一使用主惯量和主轴，兼容 diaginertia 与 fullinertia。
+    original = spec.compile().body("hammer_Object")
     head = spec.geom("hammer_head_visual")
     mesh = spec.mesh(head.meshname)
 
     # 由 MuJoCo 根据现有网格计算新增部分的质心和惯量。
     extra = mujoco.MjSpec()
-    extra.add_mesh(name="head", file=str(HAMMER_ASSETS / mesh.file),
+    extra.add_mesh(name="head", file=str(ASSETS / f"hammer-{hammer_model_id}" / mesh.file),
                    scale=mesh.scale, inertia=mesh.inertia)
     body = extra.worldbody.add_body()
     body.add_freejoint()
@@ -32,7 +34,7 @@ def add_head_mass(spec: mujoco.MjSpec, extra_mass: float) -> None:
     center = (hammer.mass * hammer.ipos + extra_mass * added.ipos) / total_mass
     inertia = np.zeros((3, 3))
     for mass, pos, quat, diagonal in (
-        (hammer.mass, hammer.ipos, hammer.iquat, hammer.inertia),
+        (hammer.mass, hammer.ipos, original.iquat, original.inertia),
         (extra_mass, added.ipos, added.iquat, added.inertia),
     ):
         rotation = np.empty(9)

@@ -2,12 +2,12 @@
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
 from functools import partial
 import json
 from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 import mujoco
 import numpy as np
@@ -22,6 +22,9 @@ from generation.hammer_geometry import HANDLE_VISUAL, handle_size
 from hammer_rl.env_cfg import hammer_mujoco_cfg
 from generation.resets import STATE_FIELDS, restore_scene_state
 
+DEFAULT_MAX_ATTEMPTS = 20
+
+
 def restore_bank(sim, bank, indices):
     """恢复与 reset_scene 相同的完整缓存状态。"""
     sim.reset()
@@ -29,8 +32,9 @@ def restore_bank(sim, bank, indices):
     sim.forward()
 
 
-def bank_simulation(bank, indices, device="cuda:0"):
-    spec = hammer_scene_spec(SCENE, float(bank["hammer_head_extra_mass"]))
+def bank_simulation(bank, indices, device="cuda:0", hammer_model_id=1):
+    """同一仿真实例中的场景共用一个锤子模型。"""
+    spec = hammer_scene_spec(SCENE, float(bank["hammer_head_extra_mass"]), hammer_model_id)
     model = spec.compile()
     # 与 generation.hammer_generate.create_simulation 使用相同的物理设置。
     cfg = SimulationCfg(nconmax=128, njmax=1024, mujoco=hammer_mujoco_cfg(model.opt))
@@ -60,24 +64,48 @@ def _stable_window(simulation, position, quaternion):
     return True
 
 
-def create_scene(rng, hammer_head_extra_mass=0.0, placement=4):
-    model = hammer_scene_spec(SCENE, hammer_head_extra_mass).compile()
+def _try_stable_placement(model, data, rng, placement, hammer_model_id):
+    simulation = settle_placement(model, data, rng, placement, hammer_model_id)
+    hammer = data.body("hammer_Object")
+    if not _stable_window(simulation, hammer.xpos.copy(), hammer.xquat.copy()):
+        return None
+    simulation.data.time[:] = 0
+    sync_data(simulation, data)
+    return simulation
+
+
+def create_scene(rng, hammer_head_extra_mass=0.0, placement=4, hammer_model_id=1):
+    model = hammer_scene_spec(SCENE, hammer_head_extra_mass, hammer_model_id).compile()
     data = mujoco.MjData(model)
-    while True:
-        simulation = settle_placement(model, data, rng, placement)
-        if _stable_window(simulation, data.body("hammer_Object").xpos.copy(),
-                          data.body("hammer_Object").xquat.copy()):
-            simulation.data.time[:] = 0
-            sync_data(simulation, data)
+    for _ in range(DEFAULT_MAX_ATTEMPTS):
+        simulation = _try_stable_placement(model, data, rng, placement, hammer_model_id)
+        if simulation is not None:
             return model, data, simulation
-        del simulation
+    raise RuntimeError(f"hammer={hammer_model_id}, placement={placement}："
+                       f"采样 {DEFAULT_MAX_ATTEMPTS} 次均未通过稳定性检查")
 
 
-def prepare_scene(rng, test_set, hammer_head_extra_mass=0.0, placement=4):
+def prepare_scene(rng, test_set, hammer_head_extra_mass=0.0, placement=4, hammer_model_id=1,
+                  *, max_attempts=DEFAULT_MAX_ATTEMPTS, label="scene"):
     from visualization.camera_rgb_pointcloud import CameraRGBPointCloud
 
-    while True:
-        model, data, simulation = create_scene(rng, hammer_head_extra_mass, placement)
+    label = f"{label}, hammer={hammer_model_id}, placement={placement}"
+    print(f"{label}: 开始生成", flush=True)
+    model = hammer_scene_spec(SCENE, hammer_head_extra_mass, hammer_model_id).compile()
+    data = mujoco.MjData(model)
+    indices = np.array([0])
+    handle_geom_id = model.geom(HANDLE_VISUAL).id
+    for attempt in range(1, max_attempts + 1):
+        progress = f"{label}, attempt={attempt}/{max_attempts}"
+        print(f"{progress}: 开始沉降与初次稳定性检查", flush=True)
+        phase_start = monotonic()
+        simulation = _try_stable_placement(model, data, rng, placement, hammer_model_id)
+        if simulation is None:
+            print(f"{progress}: 未通过初次稳定性检查（{monotonic() - phase_start:.1f} 秒）", flush=True)
+            continue
+        print(f"{progress}: 初次稳定性检查通过（{monotonic() - phase_start:.1f} 秒），"
+              "开始缓存状态稳定性复核", flush=True)
+        phase_start = monotonic()
         # S 是最终准备保存的完整状态；复核只推进重建后的单环境仿真。
         bank = {name: getattr(data, name).copy()[None] for name in STATE_FIELDS}
         bank.update(hammer_pos=data.body("hammer_Object").xpos.copy()[None],
@@ -85,32 +113,50 @@ def prepare_scene(rng, test_set, hammer_head_extra_mass=0.0, placement=4):
                     hammer_head_extra_mass=np.asarray(hammer_head_extra_mass))
         device = simulation.device
         del simulation
-        indices = np.array([0])
-        simulation = bank_simulation(bank, indices, device=device)
+        simulation = bank_simulation(bank, indices, device=device, hammer_model_id=hammer_model_id)
         if not _stable_window(simulation, bank["hammer_pos"][0], bank["hammer_quat"][0]):
             del simulation
+            print(f"{progress}: 未通过缓存状态稳定性复核（{monotonic() - phase_start:.1f} 秒）", flush=True)
             continue
+        print(f"{progress}: 缓存状态稳定性复核通过（{monotonic() - phase_start:.1f} 秒），"
+              "开始相机采集", flush=True)
+        phase_start = monotonic()
         # 回到同一个 S 后才采图；不保存复核推进后的末态。
         restore_bank(simulation, bank, indices)
         sync_data(simulation, data)
-        camera = CameraRGBPointCloud(model)
-        camera.renderer.update_scene(data, camera=camera.camera)
-        camera.renderer.enable_segmentation_rendering()
-        segmentation = camera.renderer.render()[::4, ::4]
-        camera.renderer.disable_segmentation_rendering()
-        # 与相机点云同分辨率：仅接纳锤柄存在可见像素的场景。
-        if np.any((segmentation[..., 0] == model.geom(HANDLE_VISUAL).id)
-                  & (segmentation[..., 1] == mujoco.mjtObj.mjOBJ_GEOM)):
-            break
-        camera.close()
         del simulation
-    sample = capture_scene_state(model, data)
-    sample["source_type"] = np.int64(0 if placement == FLAT_STRIKE_FACE_DOWN else placement)
-    captured, frame = capture_observation(data, camera)
-    sample.update(captured)
-    del simulation
-    grasps, _ = generate_grasps(model, data, frame, convert_first=False, apply_nms=not test_set)
-    return sample, prepare_candidates(grasps, sample, 30 if test_set else 1)
+        camera = CameraRGBPointCloud(model)
+        try:
+            camera.renderer.update_scene(data, camera=camera.camera)
+            camera.renderer.enable_segmentation_rendering()
+            segmentation = camera.renderer.render()[::4, ::4]
+            camera.renderer.disable_segmentation_rendering()
+            # 与相机点云同分辨率：仅接纳锤柄存在可见像素的场景。
+            if not np.any((segmentation[..., 0] == handle_geom_id)
+                          & (segmentation[..., 1] == mujoco.mjtObj.mjOBJ_GEOM)):
+                print(f"{progress}: 相机看不到锤柄（{monotonic() - phase_start:.1f} 秒）", flush=True)
+                continue
+            captured, frame = capture_observation(data, camera, close_camera=False)
+        finally:
+            camera.close()
+        print(f"{progress}: 相机采集完成（{monotonic() - phase_start:.1f} 秒），开始 AnyGrasp 推理", flush=True)
+        phase_start = monotonic()
+        grasps, _ = generate_grasps(model, data, frame, convert_first=False,
+                                    apply_nms=not test_set, allow_empty=True)
+        inference_time = monotonic() - phase_start
+        if not len(grasps["scores"]):
+            print(f"{progress}: AnyGrasp 没有生成抓取候选（{inference_time:.1f} 秒）", flush=True)
+            continue
+        print(f"{progress}: AnyGrasp 推理完成（{inference_time:.1f} 秒），开始转换抓姿", flush=True)
+        phase_start = monotonic()
+        sample = capture_scene_state(model, data)
+        sample["hammer_model_id"] = np.int64(hammer_model_id)
+        sample["source_type"] = np.int64(0 if placement == FLAT_STRIKE_FACE_DOWN else placement)
+        sample.update(captured)
+        candidates = prepare_candidates(grasps, sample, 30 if test_set else 1)
+        print(f"{progress}: 抓姿转换完成（{monotonic() - phase_start:.1f} 秒）", flush=True)
+        return sample, candidates
+    raise RuntimeError(f"{label}：已用完 {max_attempts} 次采样，请查看各次尝试的检查结果")
 
 
 def capture_scene_state(model, data):
@@ -164,7 +210,8 @@ def export_scene_context(data_file, scene_index, output):
     from visualization.camera_rgb_pointcloud import CameraRGBPointCloud
 
     with np.load(data_file) as bank:
-        model = hammer_scene_spec(SCENE, float(bank["hammer_head_extra_mass"])).compile()
+        hammer_model_id = int(bank["hammer_model_id"][scene_index])
+        model = hammer_scene_spec(SCENE, float(bank["hammer_head_extra_mass"]), hammer_model_id).compile()
         data = mujoco.MjData(model)
         for name in STATE_FIELDS:
             getattr(data, name)[:] = bank[name][scene_index]
@@ -177,7 +224,7 @@ def export_scene_context(data_file, scene_index, output):
     observation, _ = capture_observation(data, camera, rgb_path=rgb_path)
     depth = observation.pop("depth")[0]
     np.save(depth_path, depth)
-    context = dict(task_id="hammer", profile_id="default", scene_id=scene_index,
+    context = dict(task_id="hammer", profile_id="default", scene_id=scene_index, hammer_model_id=hammer_model_id,
         data_file=str(Path(data_file).resolve()), rgb=rgb_path.name, depth=depth_path.name,
         depth_unit="m", depth_invalid=0, width=depth.shape[1], height=depth.shape[0],
         rgb_width=camera.width, rgb_height=camera.height,
@@ -196,23 +243,25 @@ def export_scene_context(data_file, scene_index, output):
     print(f"scene context: {output.resolve()}")
 
 
-def _prepare_scene_task(index, seed, test_set, hammer_head_extra_mass, placements):
+def _prepare_scene_task(index, seed, test_set, hammer_head_extra_mass, placements, hammer_model_ids,
+                        max_attempts):
     rng = np.random.default_rng(np.random.SeedSequence([seed, index]))
     try:
         placement = int(placements[index])
         if placement == 0 and index % 2:
             placement = FLAT_STRIKE_FACE_DOWN
-        return prepare_scene(rng, test_set, hammer_head_extra_mass, placement)
+        return prepare_scene(rng, test_set, hammer_head_extra_mass, placement, int(hammer_model_ids[index]),
+                             max_attempts=max_attempts, label=f"scene={index}, seed={seed}")
     except Exception as error:
         raise RuntimeError(f"准备场景失败：scene={index}, seed={seed}\n{error}") from error
 
 
-def stratified_split(sources, seed):
+def stratified_split(sources, seed, validation_fraction=1 / 6):
     rng = np.random.default_rng(seed)
     split = np.zeros(len(sources), dtype=np.int64)
     for source in np.unique(sources):
         indices = rng.permutation(np.flatnonzero(sources == source))
-        split[indices[:round(len(indices) / 6)]] = 1
+        split[indices[:round(len(indices) * validation_fraction)]] = 1
     return split
 
 
@@ -247,13 +296,15 @@ def main():
     parser.add_argument("--output", help="输出路径，默认按普通/测试模式选择")
     parser.add_argument("--resume", action="store_true", help="从输出数据集的下一场景继续生成")
     parser.add_argument("--test-set", action="store_true",
-                        help="独立生成 40 个测试场景，忽略三个场景数量参数，不再划分，"
+                        help="独立生成 45 个测试场景，每类每把锤子 3 个，忽略三个场景数量参数，不再划分，"
                              "每场景最多保留 30 个最高分抓姿")
-    parser.add_argument("--num-scenes", type=int, default=300)
-    parser.add_argument("--legacy-per-placement", type=int, default=60)
-    parser.add_argument("--random-scenes", type=int, default=60)
+    parser.add_argument("--num-scenes", type=int, default=375)
+    parser.add_argument("--legacy-per-placement", type=int, default=75)
+    parser.add_argument("--random-scenes", type=int, default=75)
     parser.add_argument("--seed", type=int, help="随机种子，普通模式默认 42，测试模式默认 43")
     parser.add_argument("--workers", type=int, default=1, help="场景生成进程数（默认串行）")
+    parser.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS,
+                        help=f"单场景采样次数上限（默认 {DEFAULT_MAX_ATTEMPTS}）")
     parser.add_argument("--hammer-head-extra-mass", type=float, default=0.0)
     parser.add_argument("--scene-context", type=Path, help="仅从既有 bank 导出离线场景上下文")
     parser.add_argument("--data-file", type=Path)
@@ -262,6 +313,8 @@ def main():
     if args.scene_context is not None:
         export_scene_context(args.data_file, args.scene_index, args.scene_context)
         return
+    if args.max_attempts < 1:
+        parser.error("--max-attempts 必须大于 0")
     if args.seed is None:
         args.seed = 43 if args.test_set else 42
     if args.output is None:
@@ -271,8 +324,8 @@ def main():
     if not output.name.endswith(".npz"):
         output = output.with_name(output.name + ".npz")
     if args.test_set:
-        args.num_scenes = 40
-        placements = np.repeat(np.arange(5), 8)
+        placements = np.repeat(np.arange(5), 9)
+        args.num_scenes = len(placements)
     else:
         placements = np.repeat(np.arange(5), [args.legacy_per_placement] * 4 + [args.random_scenes])
     previous, start = None, 0
@@ -282,17 +335,24 @@ def main():
         start = len(previous["offsets"]) - 1
     if start >= args.num_scenes:
         return
+    hammer_model_ids = np.arange(len(placements)) % 3 + 1
+    # 每类按锤子分层，每组 25 个场景中随机选 5 个验证场景。
     split = (np.ones(args.num_scenes, dtype=np.int64) if args.test_set
-             else stratified_split(placements, args.seed))
+             else stratified_split(placements * 3 + hammer_model_ids, args.seed, validation_fraction=1 / 5))
     task = partial(_prepare_scene_task, seed=args.seed, test_set=args.test_set,
-                   hammer_head_extra_mass=args.hammer_head_extra_mass, placements=placements)
+                   hammer_head_extra_mass=args.hammer_head_extra_mass, placements=placements,
+                   hammer_model_ids=hammer_model_ids, max_attempts=args.max_attempts)
     indices = range(start, args.num_scenes)
-    with (ProcessPoolExecutor(max_workers=args.workers, mp_context=get_context("spawn"))
-          if args.workers > 1 else nullcontext()) as executor:
+    executor = (ProcessPoolExecutor(max_workers=args.workers, mp_context=get_context("spawn"))
+                if args.workers > 1 else None)
+    try:
         results = executor.map(task, indices) if executor is not None else map(task, indices)
         for index, (sample, candidates) in enumerate(results, start):
             previous = _save_bank(output, sample, candidates, previous, split, args.hammer_head_extra_mass)
             print(f"scene {index}: candidates={len(candidates)}", flush=True)
+    finally:
+        if executor is not None:
+            executor.shutdown(cancel_futures=True)
 
 
 if __name__ == "__main__":

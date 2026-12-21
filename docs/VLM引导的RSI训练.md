@@ -33,7 +33,7 @@ export MPLBACKEND=Agg
 将 `hand_image` 改为人手抓锤照片文件或仅包含照片的目录路径。生成初始奖励时，按文件名排序读取目录中的全部照片。`mapping` 直接读取 ContactPose 的 `full28_use/hammer` 右手关节和接触热力图，复用官方函数建立骨段对应，并在内存生成三视角编号热力图。同一次 VLM 请求依次判断主要承力关节、确定人手与夹爪对应、生成单一参考抓姿并设计奖励。数据源和手侧见 `mapping/configs/mapping.yaml`；最终映射和新奖励程序均保存为 V3.0。 [奖励提示词](../vlm_reward/prompts/reward_design.md)
 
 ```bash
-bank="/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/reset_bank_v1_300_light.npz"
+bank="/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/train_v1_375_light.npz"
 run_dir="weight/hammer_rl/runs/vlm_$(date +%Y%m%d_%H%M%S)"
 hand_image="data/grasp_picture"
 env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
@@ -41,14 +41,14 @@ env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
   python -m vlm_reward.reward_designer \
   --hand-image "$hand_image" --data-file "$bank" \
   --description "敲击时保持三次有效命中，尽可能提高每一击的平均力" \
-  --num-envs 2500 \
-  --total-iterations 600 --max-iterations 50 \
+  --num-envs 2000 \
+  --total-iterations 800 --max-iterations 50 \
   --output-dir "$run_dir"
 ```
 
 命令保存 `mapping.json` 和 `reward_v1.json` 后直接启动 PPO。每份奖励程序用 `operators` 定义算子、用 `metrics` 定义诊断指标、用 `reward` 给出完整的逐回合回报。新一轮可以增删这些定义。[程序接口](../vlm_reward/prompts/reward_program.md)
 
-指定缓存包含 250 个训练场景和 50 个反馈评估场景。每次 reset 由 SGS 抽取训练场景，actor 从该场景的 AnyGrasp 最高分抓姿探索一次 6 维局部残差，随后执行固定锤击轨迹。每轮内循环使用同一份奖励配方，轮间由 VLM 根据评估反馈修正配方并续训。
+指定缓存包含 300 个训练场景和 75 个反馈评估场景。每次 reset 由 SGS 抽取训练场景，actor 从该场景的 AnyGrasp 最高分抓姿探索一次 6 维局部残差，随后执行固定锤击轨迹。每轮内循环使用同一份奖励配方，轮间由 VLM 根据评估反馈修正配方并续训。
 
 每轮 PPO 训练结束后（含末轮），采集器加载本轮 PPO 更新中平均 `Train/total_reward` 最高的权重 `$run_dir/ppo_vN/model_best.pt`。外循环使用采集器默认的 `--split all --episodes 0`，覆盖缓存的全部训练和反馈评估场景，每场景只重放 AnyGrasp 最高分候选，执行一次 Actor 残差调整和完整抓取、抬升、保持、三次敲击任务，每个场景得到一条 Episode。原始 train/eval 标签保留；采集和常规评估均关闭物理随机化。初始 RGB-D 覆盖全部场景，按任务结果分类保存代表性四阶段回放。[采集实现](../vlm_prior_dataset/adapters/hammer.py)
 

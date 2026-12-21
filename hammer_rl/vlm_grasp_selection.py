@@ -169,8 +169,13 @@ def grasp_decision(scene_id, candidates, result, response_id, priors, extra_dept
 
 
 def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
-                    concurrency=4, extra_depth=0.03):
-    """根据深度图、全部候选和先验生成抓姿。"""
+                    concurrency=4, extra_depth=0.03, previous=(), save=None):
+    """沿用已有抓姿，逐场景生成并保存缺少的抓姿。"""
+    decisions = {item["scene_id"]: item for item in previous}
+    remaining = [scene_id for scene_id in scenes if scene_id not in decisions]
+    if not remaining:
+        return [decisions[scene_id] for scene_id in scenes]
+
     with np.load(data_file) as source:
         bank = dict(source)
     config = yaml.safe_load(config_file.read_text())
@@ -182,10 +187,23 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
     gripper_images = hand_image_inputs(ROOT / "data/gripper_picture")
     gripper_info = dict(gripper_description(ROOT / profile["gripper_profile"]["model_xml"]),
                         max_aperture_m=gripper["max_aperture_m"])
-    decisions = {}
+    pending = {}
+
+    def collect(future):
+        scene_id, candidates, priors = pending.pop(future)
+        error = future.exception()
+        if error is not None:
+            return scene_id, error
+        result, response_id = future.result()
+        decisions[scene_id] = grasp_decision(
+            scene_id, candidates, result, response_id, priors, extra_depth)
+        if save is not None:
+            save([decisions[scene_id] for scene_id in scenes if scene_id in decisions])
+        print(f"vlm_prior: scene={scene_id}, candidate={result['candidate_id']}", flush=True)
+
     with TemporaryDirectory(prefix="hammer_vlm_") as temporary, ThreadPoolExecutor(max_workers=concurrency) as pool:
-        pending = {}
-        for scene_id in scenes:
+        failure = None
+        for scene_id in remaining:
             scene_file = Path(temporary) / f"scene_{scene_id:04d}.json"
             context, visual, images = prepare_scene(
                 bank, scene_id, model, profile, gripper, data_file, scene_file, depth_offset)
@@ -194,19 +212,21 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
             future = pool.submit(design, config, prompt, request, images + gripper_images,
                                  schema=schema, name="grasp_selection", request_retries=2)
             pending[future] = (scene_id, context["anygrasp_candidates"], priors)
+            if len(pending) == concurrency:
+                failure = collect(next(as_completed(pending)))
+                if failure is not None:
+                    break
         for future in as_completed(pending):
-            scene_id, candidates, priors = pending[future]
-            try:
-                result, response_id = future.result()
-            except APIConnectionError as exc:
-                raise RuntimeError(
-                    f"场景 {scene_id} 的 VLM 请求重试后仍无法连接（模型 {config['model']}）。"
-                    "请检查 OPENAI_BASE_URL 和代理配置。"
-                ) from exc
-            decisions[scene_id] = grasp_decision(
-                scene_id, candidates, result, response_id, priors, extra_depth)
-            print(f"vlm_prior: scene={scene_id}, candidate={result['candidate_id']}",
-                  flush=True)
+            error = collect(future)
+            failure = failure or error
+    if failure is not None:
+        scene_id, error = failure
+        if isinstance(error, APIConnectionError):
+            raise RuntimeError(
+                f"场景 {scene_id} 的 VLM 请求重试后仍无法连接（模型 {config['model']}）。"
+                "请检查 OPENAI_BASE_URL 和代理配置。"
+            ) from error
+        raise error
     return [decisions[scene_id] for scene_id in scenes]
 
 

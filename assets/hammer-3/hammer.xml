@@ -1,0 +1,72 @@
+<mujoco model="ycb_048_hammer">
+  <!-- YCB 048_hammer / google_16k。原点在可抓区中部，+X 朝柄尾，+Z 朝敲击面。 -->
+  <default>
+    <default class="hammer_visual">
+      <geom type="mesh" group="2" contype="0" conaffinity="0" material="hammer_material"/>
+    </default>
+    <default class="hammer_collision">
+      <geom type="mesh" group="3" mass="0" friction="0.5 0.005 0.0001"/>
+      <default class="hammer_head_collision">
+        <geom condim="6" friction="0.3 0.005 0.0001"/>
+      </default>
+    </default>
+  </default>
+
+  <asset>
+    <texture name="hammer_albedo" type="2d" file="textures/texture_map.png"/>
+    <material name="hammer_material" texture="hammer_albedo"/>
+    <mesh name="hammer_handle" file="meshes/handle.obj"/>
+    <mesh name="hammer_head" file="meshes/head.obj"/>
+    <mesh name="handle001" file="meshes/collision/handle001.obj"/>
+    <mesh name="handle002" file="meshes/collision/handle002.obj"/>
+    <mesh name="handle003" file="meshes/collision/handle003.obj"/>
+    <mesh name="handle004" file="meshes/collision/handle004.obj"/>
+    <mesh name="handle005" file="meshes/collision/handle005.obj"/>
+    <mesh name="head001" file="meshes/collision/head001.obj"/>
+    <mesh name="head002" file="meshes/collision/head002.obj"/>
+    <mesh name="head003" file="meshes/collision/head003.obj"/>
+    <mesh name="head004" file="meshes/collision/head004.obj"/>
+    <mesh name="head005" file="meshes/collision/head005.obj"/>
+    <mesh name="head006" file="meshes/collision/head006.obj"/>
+    <mesh name="head007" file="meshes/collision/head007.obj"/>
+    <mesh name="head008" file="meshes/collision/head008.obj"/>
+    <mesh name="head009" file="meshes/collision/head009.obj"/>
+    <mesh name="head010" file="meshes/collision/head010.obj"/>
+    <mesh name="head011" file="meshes/collision/head011.obj"/>
+    <mesh name="head012" file="meshes/collision/head012.obj"/>
+  </asset>
+
+  <worldbody>
+    <body name="Object">
+      <freejoint name="hammer_free"/>
+      <!-- 按木柄和金属锤头的体积与估计密度（750、7000 kg/m³）分配 YCB 标称质量，再将两部分质量均减半。 -->
+      <inertial mass="0.3325" pos="-0.1332950267 -8.009855945e-05 0.003285527217"
+                fullinertia="0.00027585656935 0.00241268662 0.0021699940465 1.7379626125e-06 0.0000788877444 1.887238688e-06"/>
+      <geom name="handle_visual" class="hammer_visual" mesh="hammer_handle"/>
+      <geom name="head_visual" class="hammer_visual" mesh="hammer_head"/>
+      <site name="head_center" pos="-0.1681952192 -2.347553515e-05 0.004236123364" size="0.001" rgba="0 0 0 0"/>
+      <site name="strike_face_center" pos="-0.1727 0.0001 0.0616" size="0.001" rgba="0 0 0 0"/>
+      <body name="handle_collision" childclass="hammer_collision">
+        <geom name="handle001" mesh="handle001"/>
+        <geom name="handle002" mesh="handle002"/>
+        <geom name="handle003" mesh="handle003"/>
+        <geom name="handle004" mesh="handle004"/>
+        <geom name="handle005" mesh="handle005"/>
+      </body>
+      <body name="head_collision" childclass="hammer_head_collision">
+        <geom name="head001" mesh="head001"/>
+        <geom name="head002" mesh="head002"/>
+        <geom name="head003" mesh="head003"/>
+        <geom name="head004" mesh="head004"/>
+        <geom name="head005" mesh="head005"/>
+        <geom name="head006" mesh="head006"/>
+        <geom name="head007" mesh="head007"/>
+        <geom name="head008" mesh="head008"/>
+        <geom name="head009" mesh="head009"/>
+        <geom name="head010" mesh="head010"/>
+        <geom name="head011" mesh="head011"/>
+        <geom name="head012" mesh="head012"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

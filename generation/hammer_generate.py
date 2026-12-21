@@ -27,9 +27,16 @@ PLACEMENT_GAP = 0.0005
 FLAT_STRIKE_FACE_DOWN = 5
 
 
-def hammer_scene_spec(scene_path, hammer_head_extra_mass):
-    spec = mujoco.MjSpec.from_file(str(scene_path))
-    add_head_mass(spec, hammer_head_extra_mass)
+def hammer_scene_spec(scene_path, hammer_head_extra_mass, hammer_model_id=1):
+    if hammer_model_id == 1:
+        spec = mujoco.MjSpec.from_file(str(scene_path))
+    else:
+        scene_path = Path(scene_path).resolve()
+        with mujoco.MjVfs() as vfs:
+            vfs[str(scene_path)] = scene_path.read_bytes().replace(
+                b"../hammer-1/hammer.xml", f"../hammer-{hammer_model_id}/hammer.xml".encode())
+            spec = mujoco.MjSpec.from_file(str(scene_path), vfs=vfs)
+    add_head_mass(spec, hammer_head_extra_mass, hammer_model_id)
     spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
     spec.option.noslip_iterations = 0
     return spec
@@ -115,7 +122,7 @@ def launch_viewer(model, data, simulation):
             time.sleep(max(0, 0.02 - (time.monotonic() - start)))
 
 
-def sample_placement(model, rng, placement):
+def sample_placement(model, rng, placement, hammer_model_id=1):
     """以支架坐标系返回锤子的初始位置和 wxyz 四元数。"""
     floor = model.geom("support_L_support_short_leg")
     wall = model.geom("support_L_support_long_leg")
@@ -123,10 +130,17 @@ def sample_placement(model, rng, placement):
     wall_top = wall.pos[2] + wall.size[2]
     handle, head = hammer_vertices(model)
 
-    if placement == 2:
+    short_handle_lean = placement == 2 and hammer_model_id == 2
+    hammer_two_head_down = placement == 1 and hammer_model_id == 2
+    if short_handle_lean:
+        # hammer-2 露出柄长小于支架高差，锤尾落底，锤头抵住挡板内侧。
+        rotation = Rotation.from_euler("ZYX", [180, 87.8, -36], degrees=True)
+    elif placement == 2:
         # 锤尾落在底板，锤头最低接触区落在挡板顶面。
+        roll = 1.5 if hammer_model_id == 3 else 0.0  # 绕锤柄轴微调锤头与挡板的接触。
+
         def top_rotation(angle):
-            return Rotation.from_euler("ZY", [180, 180 - angle], degrees=True)
+            return Rotation.from_euler("ZYX", [180, 180 - angle, roll], degrees=True)
 
         def height_difference(angle):
             rotation = top_rotation(angle)
@@ -135,7 +149,11 @@ def sample_placement(model, rng, placement):
 
         rotation = top_rotation(brentq(height_difference, 30, 89))
     elif placement == 1:
-        rotation = Rotation.from_euler("YZ", [rng.uniform(52, 60), 180], degrees=True)
+        tilt = {1: (52, 60), 2: (52.8, 53.2), 3: (46, 46.75)}[hammer_model_id]
+        rotation = Rotation.from_euler("YZ", [rng.uniform(*tilt), 180], degrees=True)
+        if hammer_two_head_down:
+            # 绕锤柄轴微调，使锤头在底板上的接触更稳定。
+            rotation = rotation * Rotation.from_euler("x", 4, degrees=True)
     elif placement == 3:
         # +X 向上，锤头背部承重，随后绕支架 Z 轴改变朝向。
         upright = Rotation.from_matrix([[0, 1, 0], [0, 0, 1], [1, 0, 0]])
@@ -152,16 +170,19 @@ def sample_placement(model, rng, placement):
     bottom = min(handle[:, 2].min(), head[:, 2].min())
     z = floor_top - bottom + PLACEMENT_GAP
 
-    if placement == 1:
-        x = wall.pos[0] + wall.size[0] - handle[:, 0].min() + PLACEMENT_GAP
-        y = wall.pos[1] + rng.uniform(-0.05, 0.05)
+    if placement == 1 or short_handle_lean:
+        contact = head if short_handle_lean else handle
+        x = wall.pos[0] + wall.size[0] - contact[:, 0].min() + PLACEMENT_GAP
+        y_range = (0.023, 0.04) if hammer_two_head_down else (-0.05, 0.05)
+        y = wall.pos[1] + rng.uniform(*y_range)
     elif placement == 2:
         contact = head[head[:, 2] < head[:, 2].min() + 0.0001]
         x = wall.pos[0] - contact[:, 0].mean()
         y = wall.pos[1] + rng.uniform(-0.05, 0.05)
     elif placement == 4:
         x = floor.pos[0] + rng.uniform(-0.04, 0)
-        y = floor.pos[1] - floor.size[1] - handle[:, 1].min() - rng.uniform(0.065, 0.067)
+        overhang = {1: (0.065, 0.067), 2: (0.0445, 0.0462), 3: (0.0673, 0.0693)}[hammer_model_id]
+        y = floor.pos[1] - floor.size[1] - handle[:, 1].min() - rng.uniform(*overhang)
     else:
         x_offset = rng.uniform(-0.02, 0.02) if placement == 3 else rng.uniform(0, 0.04)
         x = floor.pos[0] + x_offset
@@ -170,10 +191,10 @@ def sample_placement(model, rng, placement):
     return np.array([x, y, z]), rotation.as_quat(scalar_first=True)
 
 
-def settle_placement(model, data, rng, placement):
+def settle_placement(model, data, rng, placement, hammer_model_id=1):
     mujoco.mj_resetData(model, data)
     mujoco.mj_forward(model, data)
-    position, quaternion = sample_placement(model, rng, placement)
+    position, quaternion = sample_placement(model, rng, placement, hammer_model_id)
     support = data.body("support_L_support")
     qpos = data.joint("hammer_hammer_free").qpos
     qpos[:3] = support.xpos + support.xmat.reshape(3, 3) @ position

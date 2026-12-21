@@ -88,7 +88,7 @@ def anygrasp_runtime():
             sys.path[:] = previous_path
 
 
-def infer(input_path, output_path, *, apply_nms=True):
+def infer(input_path, output_path, *, apply_nms=True, allow_empty=False):
     input_path, output_path = Path(input_path).resolve(), Path(output_path).resolve()
     with anygrasp_runtime():
         # 此 SDK 仍使用 NumPy 1.24 移除的别名；只在推理进程补充兼容。
@@ -109,6 +109,10 @@ def infer(input_path, output_path, *, apply_nms=True):
                 apply_object_mask=True, dense_grasp=True, collision_detection=True,
             )
         if gg is None or len(gg) == 0:
+            if allow_empty:
+                np.savez(output_path, translations=np.empty((0, 3)), rotations=np.empty((0, 3, 3)),
+                         depths=np.empty(0), widths=np.empty(0), scores=np.empty(0))
+                return
             raise RuntimeError("AnyGrasp 没有生成抓取候选")
         if apply_nms:
             gg = gg.nms()
@@ -119,12 +123,14 @@ def infer(input_path, output_path, *, apply_nms=True):
         )
 
 
-def _run_anygrasp(input_path, output_path, *, apply_nms=True):
+def _run_anygrasp(input_path, output_path, *, apply_nms=True, allow_empty=False):
     """把 SDK 输出带回父进程，并保留失败输入，避免临时目录清理后无法复现。"""
     command = [ANYGRASP_PY, "-u", str(Path(__file__).resolve()), "--infer",
                str(input_path), str(output_path)]
     if not apply_nms:
         command.append("--no-nms")
+    if allow_empty:
+        command.append("--allow-empty")
     result = subprocess.run(
         command, cwd=ROOT / "weight/local_runtime",
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -147,7 +153,7 @@ def _run_anygrasp(input_path, output_path, *, apply_nms=True):
 
 
 def generate_grasps(model, data, frame, *, full_scene=False, workspace_bounds=None,
-                    convert_first=True, apply_nms=True):
+                    convert_first=True, apply_nms=True, allow_empty=False):
     from generation.hammer_geometry import graspable_handle_vertices, hammer_vertices
 
     points, colors = frame["points"], frame["colors"]
@@ -176,7 +182,7 @@ def generate_grasps(model, data, frame, *, full_scene=False, workspace_bounds=No
         input_path = Path(directory) / "cloud.npz"
         output_path = Path(directory) / "grasps.npz"
         np.savez(input_path, points=points, colors=colors, lims=lims)
-        _run_anygrasp(input_path, output_path, apply_nms=apply_nms)
+        _run_anygrasp(input_path, output_path, apply_nms=apply_nms, allow_empty=allow_empty)
         with np.load(output_path) as output:
             grasps = {name: output[name] for name in output.files}
 
@@ -208,4 +214,5 @@ def candidate_to_mount(grasps, i, *, extra_depth=0.03):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--infer":
-        infer(Path(sys.argv[2]), Path(sys.argv[3]), apply_nms="--no-nms" not in sys.argv[4:])
+        infer(Path(sys.argv[2]), Path(sys.argv[3]), apply_nms="--no-nms" not in sys.argv[4:],
+              allow_empty="--allow-empty" in sys.argv[4:])

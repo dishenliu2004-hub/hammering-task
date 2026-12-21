@@ -126,7 +126,7 @@ def _initial_observations(env, env_ids, candidate, seed_pos, seed_quat,
     return TensorDict({"privileged": privileged}, batch_size=[count])
 
 
-def bind_candidates(env, env_ids, candidate):
+def bind_candidates(env, env_ids, candidate, *, place_gripper=True):
     """绑定决策前候选及完整夹爪初态，沿用场景和物理随机化参数。"""
     task, data = env.hammer, env.sim.data
     obs = candidate_observations(env, env_ids, candidate)
@@ -136,16 +136,17 @@ def bind_candidates(env, env_ids, candidate):
     task.seed_pos[env_ids], task.seed_quat[env_ids] = seed_pos, seed_quat
     task.open_ctrl[env_ids] = initial[:, 8]
     task.privileged[env_ids] = initial
-    data.mocap_pos[env_ids, task.mocap_id] = pregrasp
-    data.mocap_quat[env_ids, task.mocap_id] = seed_quat
-    qadr, vadr = task.base_qadr, task.base_vadr
-    data.qpos[env_ids, qadr:qadr + 3] = pregrasp
-    data.qpos[env_ids, qadr + 3:qadr + 7] = seed_quat
-    data.qvel[env_ids, vadr:vadr + 6] = 0
-    # 保留缓存的开爪手指构型；候选开度由固定预抓段调整。
-    scene = task.scene_id[env_ids]
-    data.qpos[env_ids[:, None], task.finger_qadr] = task.bank["qpos"][scene[:, None], task.finger_qadr]
-    data.qvel[env_ids[:, None], task.finger_vadr] = task.bank["qvel"][scene[:, None], task.finger_vadr]
+    if place_gripper:
+        data.mocap_pos[env_ids, task.mocap_id] = pregrasp
+        data.mocap_quat[env_ids, task.mocap_id] = seed_quat
+        qadr, vadr = task.base_qadr, task.base_vadr
+        data.qpos[env_ids, qadr:qadr + 3] = pregrasp
+        data.qpos[env_ids, qadr + 3:qadr + 7] = seed_quat
+        data.qvel[env_ids, vadr:vadr + 6] = 0
+        # 保留缓存的开爪手指构型；候选开度由固定预抓段调整。
+        scene = task.scene_id[env_ids]
+        data.qpos[env_ids[:, None], task.finger_qadr] = task.bank["qpos"][scene[:, None], task.finger_qadr]
+        data.qvel[env_ids[:, None], task.finger_vadr] = task.bank["qvel"][scene[:, None], task.finger_vadr]
     return obs
 
 

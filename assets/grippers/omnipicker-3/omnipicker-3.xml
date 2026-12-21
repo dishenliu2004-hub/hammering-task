@@ -1,0 +1,209 @@
+<mujoco model="omnipicker-3">
+  <!-- OP3 P0, AgibotTech 6a1bde0. URDF joint coordinates in m and rad, with the open pose as qpos0. -->
+  <compiler angle="radian" meshdir="meshes"/>
+  <!-- Use the same contact settings in the parent scene when attaching base_link. -->
+  <option timestep="0.001" integrator="implicitfast" cone="elliptic">
+    <flag multiccd="disable"/>
+  </option>
+  <visual>
+    <headlight diffuse="0.8 0.8 0.8" ambient="0.45 0.45 0.45" specular="0.3 0.3 0.3"/>
+    <global azimuth="150" elevation="-15"/>
+  </visual>
+
+  <default>
+    <default class="op3">
+      <joint damping="0.01" armature="0.00001" range="-1.57 1.57"/>
+      <site size="0.001" rgba="0 0 0 0"/>
+      <default class="op3_visual">
+        <geom type="mesh" group="2" contype="0" conaffinity="0" rgba="0.09 0.09 0.09 1"/>
+      </default>
+      <default class="op3_collision">
+        <!-- Mask 1 is the scene. Masks 4 and 8 allow opposing pads to meet without internal linkage contacts. -->
+        <geom type="mesh" group="3" rgba="0 0 0 0" contype="2" conaffinity="1"
+              friction="1.1 0.5 0.01" priority="1" solref="0.006 1" solimp="0.9 0.95 0.001"/>
+        <default class="op3_narrow">
+          <geom condim="4"
+                friction="1.3 0.5 0.01" contype="4" conaffinity="9" solref="0.004 1" solimp="0.995 0.999 0.001"/>
+        </default>
+        <default class="op3_wide">
+          <geom condim="4"
+                friction="1.3 0.5 0.01" contype="8" conaffinity="5" solref="0.004 1" solimp="0.995 0.999 0.001"/>
+        </default>
+      </default>
+    </default>
+  </default>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.32 0.43 0.55" rgb2="0.13 0.17 0.22" width="256" height="1536"/>
+    <mesh name="flange" file="flange.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="bearing_cap" file="bearing_cap.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="upper_shell_l" file="upper_shell_l.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="upper_shell_r" file="upper_shell_r.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="light_panel_l" file="light_panel_l.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="light_panel_r" file="light_panel_r.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="lower_shell_l" file="lower_shell_l.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="lower_shell_r" file="lower_shell_r.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="ball_screw" file="ball_screw.STL" scale="0.001 0.001 0.001"/>
+    <mesh name="link1" file="link1.STL"/>
+    <mesh name="link12" file="link12.STL"/>
+    <mesh name="link22" file="link22.STL"/>
+    <mesh name="link14" file="link14.STL"/>
+    <mesh name="link15" file="link15.STL"/>
+    <mesh name="link16" file="link16.STL"/>
+    <mesh name="link24" file="link24.STL"/>
+    <mesh name="link25" file="link25.STL"/>
+    <mesh name="link26" file="link26.STL"/>
+    <mesh name="link17" file="link17.STL"/>
+    <mesh name="link27" file="link27.STL"/>
+    <!-- Convex sections of link16 at 25 and 45 mm along -Y. Rotate about X for link26. -->
+    <mesh name="pad_proximal" file="collision/proximal.stl"/>
+    <mesh name="pad_distal" file="collision/distal.stl"/>
+    <mesh name="pad_tip" file="collision/tip.stl"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.2 -0.3 0.4" dir="-0.2 0.3 -0.3"/>
+    <body name="base_link" childclass="op3">
+      <inertial pos="-2.8883e-05 4.2468e-07 0.04386" mass="0.2244"
+                fullinertia="0.0001366234906 8.2561621197e-05 8.215622768e-05 -9.70852846e-12 -2.1667989737e-08 1.2266385296e-09"/>
+      <!-- Rotate URDF +X to project +Y. The approach direction remains +Z. -->
+      <frame quat="1 0 0 1">
+        <geom name="flange_visual" class="op3_visual" mesh="flange" rgba="0.75 0.77 0.80 1"/>
+        <geom name="bearing_cap_visual" class="op3_visual" mesh="bearing_cap" rgba="0.75 0.77 0.80 1"/>
+        <geom name="upper_shell_l_visual" class="op3_visual" mesh="upper_shell_l" rgba="0.75 0.77 0.80 1"/>
+        <geom name="upper_shell_r_visual" class="op3_visual" mesh="upper_shell_r" rgba="0.75 0.77 0.80 1"/>
+        <geom name="light_panel_l_visual" class="op3_visual" mesh="light_panel_l" rgba="0.95 0.95 0.95 1"/>
+        <geom name="light_panel_r_visual" class="op3_visual" mesh="light_panel_r" rgba="0.95 0.95 0.95 1"/>
+        <geom name="lower_shell_l_visual" class="op3_visual" mesh="lower_shell_l" rgba="0.09 0.09 0.09 1"/>
+        <geom name="lower_shell_r_visual" class="op3_visual" mesh="lower_shell_r" rgba="0.09 0.09 0.09 1"/>
+        <geom name="ball_screw_visual" class="op3_visual" mesh="ball_screw" rgba="0.25 0.25 0.25 1"/>
+        <geom name="base_collision_part1" class="op3_collision" mesh="upper_shell_l"/>
+        <geom name="base_collision_part2" class="op3_collision" mesh="upper_shell_r"/>
+        <geom name="base_lower_l" class="op3_collision" mesh="lower_shell_l"/>
+        <geom name="base_lower_r" class="op3_collision" mesh="lower_shell_r"/>
+        <geom name="base_flange" class="op3_collision" mesh="flange"/>
+
+        <body name="link1" pos="-7.3464102067e-08 0 0.0715" quat="0.4999981634 0.5 -0.5 0.5000018366">
+          <inertial pos="0.00733605994937 4.13532958961e-08 8.35520549917e-05" mass="0.0312"
+                    fullinertia="3.27142453652e-06 2.09151254783e-06 2.38006174899e-06 -1.48856785168e-12 9.32086831434e-09 3.84999225912e-12"/>
+          <joint name="joint1" axis="1 0 0" ref="0.02" type="slide" range="0 0.02" damping="10" armature="2"/>
+          <geom name="link1_visual" class="op3_visual" mesh="link1"/>
+          <geom name="link1_collision" class="op3_collision" mesh="link1"/>
+          <body name="link12" pos="0.0115 -0.014 0" quat="-0.11395084017 0 0 0.99348638945">
+            <inertial pos="0.00500045989424 1.22046368432e-06 -5.6943855775e-05" mass="0.0087"
+                      fullinertia="3.06668192575e-07 4.90806919371e-07 2.47597684371e-07 -3.60397188717e-12 -6.97960255487e-13 -3.25044918597e-12"/>
+            <joint name="joint12" axis="0 0 -1" ref="0.011294859473"/>
+            <geom name="link12_visual" class="op3_visual" mesh="link12"/>
+            <geom name="link12_collision" class="op3_collision" mesh="link12"/>
+            <site name="pin13" pos="0.01 0 0"/>
+          </body>
+          <body name="link22" pos="0.0115 0.014 0" quat="0.11394326102 0 0 0.99348725873">
+            <inertial pos="0.00500045989424 1.22046368432e-06 -5.6943855775e-05" mass="0.0087"
+                      fullinertia="3.06668192575e-07 4.90806919371e-07 2.47597684371e-07 -3.6039718872e-12 -6.97960255383e-13 -3.25044918597e-12"/>
+            <joint name="joint22" axis="0 0 -1" ref="-0.011310117154"/>
+            <geom name="link22_visual" class="op3_visual" mesh="link22"/>
+            <geom name="link22_collision" class="op3_collision" mesh="link22"/>
+            <site name="pin23" pos="0.01 0 0"/>
+          </body>
+        </body>
+
+        <body name="link14" pos="0.030021 0 0.07066" quat="-0.70240571065 0.70240830031 0.081390308952 0.081390508649">
+          <inertial pos="0.016679 0.0020613 -3.3127e-06" mass="0.037862598693"
+                    fullinertia="3.67691850997e-06 1.14528767858e-05 9.48188088808e-06 -8.52358119112e-07 1.14166855635e-10 5.44206312231e-11"/>
+          <joint name="joint14" axis="0 0 -1" ref="0.038398221982"/>
+          <geom name="link14_visual" class="op3_visual" mesh="link14"/>
+          <geom name="link14_collision" class="op3_collision" mesh="link14"/>
+          <body name="link15" pos="0.039 0 0" quat="-3.234492845e-06 0.88056418141 -0.47392691673 1.7408307692e-06">
+            <inertial pos="0.00998631269196 -0.00114392141357 -3.0196503966e-07" mass="0.015337401307"
+                      fullinertia="2.88994861645e-06 3.69508489943e-06 1.20117321689e-06 3.24721776294e-08 -4.62025060915e-11 -5.10413754474e-11"/>
+            <geom name="link15_visual" class="op3_visual" mesh="link15"/>
+            <geom name="link15_collision" class="op3_collision" mesh="link15"/>
+            <body name="link16" pos="0.023 0 0" quat="0.57212911367 0 0 0.8201635674">
+              <inertial pos="0.0093693 -0.023586 -4.2278e-06" mass="0.0567"
+                        fullinertia="1.33224822064e-05 7.95543149466e-06 7.70572953737e-06 1.64716414591e-06 -1.00385231317e-10 1.536886121e-09"/>
+              <joint name="joint16" axis="0 0 1" ref="-0.038406294672"/>
+              <geom name="link16_visual" class="op3_visual" mesh="link16"/>
+              <geom name="hand_wide_fingertip_proximal" class="op3_wide" mesh="pad_proximal"/>
+              <geom name="hand_wide_fingertip_distal" class="op3_wide" mesh="pad_distal"/>
+              <geom name="hand_wide_fingertip_tip" class="op3_wide" mesh="pad_tip"/>
+              <site name="hand_wide_contact_tip" pos="0.018126 -0.044 0"/>
+              <site name="hand_wide_outer_tip" pos="0.01791 -0.06343 0"/>
+              <site name="link16_pin" pos="0.01261871672 -0.018022293039 8.1866653358e-09"/>
+            </body>
+          </body>
+          <site name="link14_pin" pos="-0.012797879061 -0.0056767536259 3.9293329765e-08"/>
+        </body>
+
+        <body name="link17" pos="0.0175 0 0.08875" quat="-0.67692780672 0.67693032026 0.20436954089 0.20437019537">
+          <inertial pos="0.024516 0.0030808 -3.7752e-06" mass="0.0345"
+                    fullinertia="1.13955347299e-05 1.67439360529e-05 5.94087651599e-06 1.31270672547e-07 7.8730154355e-10 4.64379823594e-11"/>
+          <joint name="joint17" axis="0 0 -1" ref="0.03848149675"/>
+          <geom name="link17_visual" class="op3_visual" mesh="link17"/>
+          <geom name="hand_wide_loop_collision" class="op3_collision" mesh="link17"/>
+          <site name="pin18" pos="0.055 0 0"/>
+        </body>
+
+        <body name="link24" pos="-0.030021 0 0.07066" quat="-0.081388804974 -0.08139376545 0.70240789979 -0.70240590806">
+          <inertial pos="0.016679 0.0020613 -3.3127e-06" mass="0.037862598693"
+                    fullinertia="3.67691850997e-06 1.14528767858e-05 9.48188088808e-06 -8.52358119112e-07 1.11238656744e-10 5.44677894824e-11"/>
+          <joint name="joint24" axis="0 0 1" ref="-0.038400717424"/>
+          <geom name="link24_visual" class="op3_visual" mesh="link24"/>
+          <geom name="link24_collision" class="op3_collision" mesh="link24"/>
+          <body name="link25" pos="0.039 0 0" quat="0.88056418142 0 0 -0.47392691674">
+            <inertial pos="0.00998631269196 0.00114392141357 3.01965036069e-07" mass="0.015337401307"
+                      fullinertia="2.88994861644e-06 3.69508489943e-06 1.20117321689e-06 -3.24721776286e-08 4.62025071224e-11 -5.10413754685e-11"/>
+            <geom name="link25_visual" class="op3_visual" mesh="link25"/>
+            <geom name="link25_collision" class="op3_collision" mesh="link25"/>
+            <body name="link26" pos="0.023 0 0" quat="-0.57213013712 0 0 0.82016285346">
+              <inertial pos="0.0093691 0.023587 4.2276e-06" mass="0.0567"
+                        fullinertia="1.33224822064e-05 7.95543149466e-06 7.70572953737e-06 -1.64716414591e-06 1.00382428826e-10 1.536886121e-09"/>
+              <joint name="joint26" axis="0 0 -1" ref="-0.038408790377"/>
+              <geom name="link26_visual" class="op3_visual" mesh="link26"/>
+              <geom name="hand_narrow_fingertip_proximal" class="op3_narrow" mesh="pad_proximal" quat="0 1 0 0"/>
+              <geom name="hand_narrow_fingertip_distal" class="op3_narrow" mesh="pad_distal" quat="0 1 0 0"/>
+              <geom name="hand_narrow_fingertip_tip" class="op3_narrow" mesh="pad_tip" quat="0 1 0 0"/>
+              <site name="hand_narrow_contact_tip" pos="0.018126 0.044 0"/>
+              <site name="hand_narrow_outer_tip" pos="0.01791 0.06343 0"/>
+              <site name="link26_pin" pos="0.012618716719 0.01802229304 -5.2367522404e-08"/>
+            </body>
+          </body>
+          <site name="link24_pin" pos="-0.012797889175 -0.0056766330458 1.39549885e-07"/>
+        </body>
+
+        <body name="link27" pos="-0.0175 0 0.08875" quat="-0.20436855532 -0.20437287384 0.67692931401 -0.67692830186">
+          <inertial pos="0.024516 0.0030808 -3.3912e-06" mass="0.0345"
+                    fullinertia="1.13952616063e-05 1.6743534741e-05 5.94073412746e-06 1.31267526304e-07 8.53755722263e-10 3.71881935623e-11"/>
+          <joint name="joint27" axis="0 0 -1" ref="0.038483997597"/>
+          <geom name="link27_visual" class="op3_visual" mesh="link27"/>
+          <geom name="hand_narrow_loop_collision" class="op3_collision" mesh="link27"/>
+          <site name="pin28" pos="0.055 0 0"/>
+        </body>
+      </frame>
+    </body>
+  </worldbody>
+
+  <equality>
+    <!-- Massless URDF terminals 13/23 and 18/28 coincide with pins on the outer links and fingers. -->
+    <connect name="push_loop_1" site1="pin13" site2="link14_pin" solref="0.003 1" solimp="0.999 0.9999 0.001"/>
+    <connect name="finger_loop_1" site1="pin18" site2="link16_pin" solref="0.003 1" solimp="0.999 0.9999 0.001"/>
+    <connect name="push_loop_2" site1="pin23" site2="link24_pin" solref="0.003 1" solimp="0.999 0.9999 0.001"/>
+    <connect name="finger_loop_2" site1="pin28" site2="link26_pin" solref="0.003 1" solimp="0.999 0.9999 0.001"/>
+  </equality>
+
+  <actuator>
+    <!-- Simulation tuning: 0 opens, 1 closes. Target stroke = 0.020 * (1 - filtered control), in metres. -->
+    <general name="gripper_actuator" joint="joint1" ctrlrange="0 1"
+             dyntype="filterexact" dynprm="0.09" biastype="affine"
+             gainprm="-2400" biasprm="2400 -120000 -1200" forcerange="-450 450"/>
+  </actuator>
+
+  <keyframe>
+    <key name="home"
+         qpos="0.02 0.011294859473 -0.011310117154 0.038398221982 -0.038406294672 0.03848149675 -0.038400717424 -0.038408790377 0.038483997597"
+         ctrl="0" act="0"/>
+    <!-- First pad contact. At zero URDF stroke the two rigid pads would overlap by 4.16 mm. -->
+    <key name="closed"
+         qpos="0.001074409422 -0.78005972765 0.78007477425 1.2305297284 -1.2220918457 1.2357531826 -1.2305309905 -1.2220930669 1.2357544625"
+         ctrl="1" act="1"/>
+  </keyframe>
+</mujoco>
