@@ -324,7 +324,7 @@ def main():
     if not output.name.endswith(".npz"):
         output = output.with_name(output.name + ".npz")
     if args.test_set:
-        placements = np.repeat(np.arange(5), 9)
+        placements = np.repeat(np.arange(5), 60)
         args.num_scenes = len(placements)
     else:
         placements = np.repeat(np.arange(5), [args.legacy_per_placement] * 4 + [args.random_scenes])

@@ -3,7 +3,6 @@
 from contextlib import nullcontext
 import json
 import os
-from pathlib import Path
 import socket
 import sys
 import time
@@ -12,7 +11,7 @@ import uuid
 from openai import OpenAI
 
 
-def _local_response(address, prompt, context, images, schema):
+def _local_response(address, prompt, context, images, schema, name=None):
     """Serve one in-memory request over a private Linux abstract Unix socket."""
     import threading
     from jsonschema import ValidationError
@@ -30,7 +29,8 @@ def _local_response(address, prompt, context, images, schema):
     with lock, socket.socket(socket.AF_UNIX) as listener:
         listener.bind("\0" + address)
         listener.listen()
-        print(f"[local-vlm] {response_id} context_bytes={len(inputs[b'context'])} "
+        label = f" name={name}" if name else ""
+        print(f"[local-vlm] {response_id}{label} context_bytes={len(inputs[b'context'])} "
               f"images={len(images)}", flush=True)
         while True:
             conn, _ = listener.accept()
@@ -60,13 +60,12 @@ def _local_response(address, prompt, context, images, schema):
                     continue
 
 
-def design(config, prompt, context, images, *, schema, name, diagnostic_path=None, validate=None,
-           request_retries=0):
+def design(config, prompt, context, images, *, schema, name, validate=None, request_retries=0):
     address = os.environ.get("CODEX_VLM_SOCKET")
     with (nullcontext() if address else OpenAI(max_retries=request_retries)) as client:
         for attempt in range(1, 4):
             if address:
-                output_text, response_id = _local_response(address, prompt, context, images, schema)
+                output_text, response_id = _local_response(address, prompt, context, images, schema, name)
                 raw = dict(id=response_id, status="completed", output_text=output_text)
             else:
                 response = client.responses.create(
@@ -98,15 +97,10 @@ def design(config, prompt, context, images, *, schema, name, diagnostic_path=Non
                     validate(result)
                 return result, response_id
             except (ValueError, TypeError, SyntaxError) as exc:
-                message = (f"VLM 响应无法用作 JSON: model={config['model']}, id={response_id}, "
+                model = (config or {}).get("model", "codex-local")
+                message = (f"VLM 响应无法用作 JSON: model={model}, id={response_id}, "
                            f"status={status}, incomplete_details={details}, "
                            f"usage={raw.get('usage')}, output_text={(output_text or '')[:200]!r}")
-                if diagnostic_path is not None:
-                    path = Path(diagnostic_path)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path = path.with_name(f"{path.stem}.attempt_{attempt}.{time.time_ns()}{path.suffix}")
-                    path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    message += f"; 原始响应: {path}"
                 if details.get("reason") == "max_output_tokens":
                     raise RuntimeError(message + "; 输出预算耗尽，请增大 max_output_tokens 后续跑") from exc
                 if attempt == 3 or refusal or status not in (None, "completed") or raw.get("error"):

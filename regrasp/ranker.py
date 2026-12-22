@@ -20,7 +20,8 @@ def network():
 def normalization(values):
     # 每个三维点或方向共用一个尺度，保留各轴的相对变化量。
     std, mean = torch.std_mean(values, dim=0, correction=0)
-    return mean, std.view(-1, 3).square().mean(1).sqrt().repeat_interleave(3)
+    # VLM 可能对同一点给出恒定坐标，限制最小尺度以免除零。
+    return mean, std.view(-1, 3).square().mean(1).sqrt().clamp_min(1e-6).repeat_interleave(3)
 
 
 def load(path):

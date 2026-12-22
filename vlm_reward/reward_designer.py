@@ -76,7 +76,7 @@ def main():
     with np.load(data_file) as bank:
         extra_mass = float(bank["hammer_head_extra_mass"])
     subprocess.run([sys.executable, "-m", "vlm_reward.reward_evolution",
-                    "--initial-recipe", str(recipe_path), "--mapping", str(mapping_path),
+                    "--initial-recipe", str(recipe_path),
                     "--data-file", str(data_file), "--output-dir", str(output), "--config", str(args.config),
                     "--total-iterations", str(args.total_iterations),
                     "--hammer-head-extra-mass", str(extra_mass),

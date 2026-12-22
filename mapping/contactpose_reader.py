@@ -26,22 +26,6 @@ def read_records(root, object_name, participants, intent="use"):
         sides = [side for side, hand in enumerate(cp.hand_joints(0)) if hand is not None]
         hands = [np.mean([cp.hand_joints(i)[side] for i in range(len(cp))], axis=0)
                  for side in sides]
-        yield dict(participant_id=participant, object_name=object_name, intent=intent,
-            hands=hands, hand_sides=[("left", "right")[side] for side in sides], hand_links=links,
+        yield dict(hands=hands, hand_sides=[("left", "right")[side] for side in sides], hand_links=links,
             vertices=np.asarray(mesh.vertices),
-            intensity=texture_proc(raw.copy()), measured=raw > 0,
-            annotation=cp.annotation_filename, contact_map=cp.contactmap_filename,
-            frame_count=len(cp))
-
-
-def contact_bone_indices(record, hand_index):
-    """复用官方 active_areas 的最近骨段关联，不判断承力关节。"""
-    from utilities.misc import closest_linesegment_point
-
-    joints = record["hands"][hand_index]
-    links = record["hand_links"]
-    vertices = record["vertices"][record["measured"]]
-    projections = closest_linesegment_point(joints[links[:, 0]], joints[links[:, 1]], vertices)
-    distances = np.linalg.norm(projections - vertices[:, None], axis=-1)
-    indices = distances.argmin(axis=1)
-    return indices, distances[np.arange(len(vertices)), indices]
+            intensity=texture_proc(raw.copy()))

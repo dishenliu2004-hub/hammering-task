@@ -43,7 +43,6 @@ class HammerEnvCfg(ManagerBasedRlEnvCfg):
     stability_position_scale: float = 0.015  # 相对平移尺度，m
     stability_rotation_scale: float = math.pi / 36  # 相对旋转尺度，5°
     impact_window_s: float = 0.04  # 首次有效命中后的冲量积分窗口，s
-    impulse_scale: float = 1.0  # 保留原法向冲量尺度，N·s；逐场景 SGS 不使用
     force_ref_n: float = 10.0  # 三次力度奖励的参考力，N
 
 

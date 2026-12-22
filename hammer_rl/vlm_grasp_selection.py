@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -136,7 +137,6 @@ def prepare_scene(bank, scene_id, model, profile, gripper, data_file, scene_file
     visual.update(**{key: bank[key][scene_id].tolist() for key in
                      ("camera_pos", "camera_quat", "intrinsics")})
     visual["camera_quaternion_order"] = "wxyz"
-    visual["rgb_intrinsics"] = (bank["intrinsics"][scene_id] * 8).tolist()
     visual, images = rgbd_inputs(visual, scene_file.parent, (0.1, 2.0))
     return scene_context(bank, scene_id, model, profile, gripper, depth_offset), visual, images[1:]
 
@@ -158,14 +158,11 @@ def grasp_request(context, visual, priors, gripper_info, gripper_image_count=1):
     return request, schema
 
 
-def grasp_decision(scene_id, candidates, result, response_id, priors, extra_depth):
-    candidate = next(item for item in candidates if item["candidate_id"] == result["candidate_id"])
+def grasp_decision(scene_id, result, extra_depth):
     final_grasp = {key: np.asarray([result[key]]) for key in ("translations", "rotations", "widths", "depths")}
     execution_pose = candidate_to_mount(final_grasp, 0, extra_depth=extra_depth)
-    return dict(scene_id=scene_id, **result, candidate_index=candidate["candidate_index"],
-                candidate=candidate, execution_pose={key: np.asarray(value).tolist()
-                                                     for key, value in execution_pose.items()},
-                action=[0.0] * 6, response_id=response_id, retrieved_priors=priors)
+    return dict(scene_id=scene_id, **result, execution_pose={key: np.asarray(value).tolist()
+                                                             for key, value in execution_pose.items()})
 
 
 def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
@@ -178,7 +175,7 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
 
     with np.load(data_file) as source:
         bank = dict(source)
-    config = yaml.safe_load(config_file.read_text())
+    config = None if os.environ.get("CODEX_VLM_SOCKET") else yaml.safe_load(config_file.read_text())
     profile = json.loads((ROOT / "vlm_prior_dataset/profiles/hammer.json").read_text())
     depth_offset = extra_depth - profile["gripper_profile"]["candidate_extra_depth_m"]
     profile["gripper_profile"]["candidate_extra_depth_m"] = extra_depth
@@ -190,13 +187,12 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
     pending = {}
 
     def collect(future):
-        scene_id, candidates, priors = pending.pop(future)
+        scene_id = pending.pop(future)
         error = future.exception()
         if error is not None:
             return scene_id, error
-        result, response_id = future.result()
-        decisions[scene_id] = grasp_decision(
-            scene_id, candidates, result, response_id, priors, extra_depth)
+        result, _ = future.result()
+        decisions[scene_id] = grasp_decision(scene_id, result, extra_depth)
         if save is not None:
             save([decisions[scene_id] for scene_id in scenes if scene_id in decisions])
         print(f"vlm_prior: scene={scene_id}, candidate={result['candidate_id']}", flush=True)
@@ -211,7 +207,7 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
             request, schema = grasp_request(context, visual, priors, gripper_info, len(gripper_images))
             future = pool.submit(design, config, prompt, request, images + gripper_images,
                                  schema=schema, name="grasp_selection", request_retries=2)
-            pending[future] = (scene_id, context["anygrasp_candidates"], priors)
+            pending[future] = scene_id
             if len(pending) == concurrency:
                 failure = collect(next(as_completed(pending)))
                 if failure is not None:
@@ -222,8 +218,9 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
     if failure is not None:
         scene_id, error = failure
         if isinstance(error, APIConnectionError):
+            model_name = (config or {}).get("model", "codex-local")
             raise RuntimeError(
-                f"场景 {scene_id} 的 VLM 请求重试后仍无法连接（模型 {config['model']}）。"
+                f"场景 {scene_id} 的 VLM 请求重试后仍无法连接（模型 {model_name}）。"
                 "请检查 OPENAI_BASE_URL 和代理配置。"
             ) from error
         raise error

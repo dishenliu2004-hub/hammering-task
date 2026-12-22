@@ -35,7 +35,7 @@ def _recipe_schema(**fields):
             "required": list(properties), "properties": properties}
 
 
-def design_schema(_gripper_keypoint_count=None):
+def design_schema():
     return _recipe_schema(grasp_guidance={"type": "string", "maxLength": 1200})
 
 

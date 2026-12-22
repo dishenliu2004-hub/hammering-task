@@ -223,12 +223,10 @@ def main():
             config["seed"] = args.seed
         args.hammer_head_extra_mass = config["hammer_head_extra_mass"]
         if args.reset_scene_sgs:
-            # 显式重置课程时采用本次缓存路径，并清除旧课程配置键。
-            config.pop("placement_sgs", None)
+            # 显式重置课程时采用本次缓存路径。
             config["scene_sgs"] = SGS_PARAMS.copy()
             config["data_file"] = str(Path(args.data_file).resolve())
         args.data_file = config["data_file"]
-        config.setdefault("split", "train")
         args.reward_recipe = args.reward_recipe_override or config.get("reward_recipe")
     else:
         stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S")

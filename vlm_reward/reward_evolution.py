@@ -119,7 +119,6 @@ def reflect(config, recipe, feedback_dir, recipe_id, *, knowledge_file, version,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--initial-recipe", type=Path, required=True)
-    parser.add_argument("--mapping", type=Path, default=None)
     parser.add_argument("--data-file", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--config", type=Path, default=ROOT / "configs/vlm.yaml")

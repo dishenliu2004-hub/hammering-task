@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -52,7 +53,7 @@ def assess(args, bank, snapshot, model):
     info = dict(gripper_description(ROOT / PROFILE["gripper_profile"]["model_xml"]),
                 max_aperture_m=gripper["max_aperture_m"])
     request, selection = grasp_request(context, visual, priors, info, len(hand))
-    config = yaml.safe_load(args.vlm_config.read_text())
+    config = None if os.environ.get("CODEX_VLM_SOCKET") else yaml.safe_load(args.vlm_config.read_text())
     schema = object_schema(
         placement_suitability=dict(type="string", enum=["good", "conditional", "poor"]),
         prior_refs=array_schema(STRING), placement_reasons=array_schema(STRING),
@@ -102,11 +103,13 @@ def install(env, arrays, snapshot, *, reset=False):
 def scenes(args):
     with np.load(args.data_file) as bank:
         source = dict(bank)
-    source.setdefault("hammer_model_id", np.ones_like(source["source_type"]))
-    roots = np.flatnonzero(source["split"] == (args.split == "eval"))
+    # 评测环境按 hammer-1 编译，混合测试集只取 hammer-1 根场景。
+    roots = np.flatnonzero((source["split"] == (args.split == "eval")) & (source["hammer_model_id"] == 1))
     if args.scene_id is not None:
         roots = roots[roots == args.scene_id]
     roots = roots[:args.episodes or None].tolist()
+    if not roots:
+        raise SystemExit("没有可评测的 hammer-1 场景")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.output.parent) as directory:
         snapshot = Path(directory) / "scene.npz"
