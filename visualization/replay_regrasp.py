@@ -5,7 +5,7 @@ N 下一场景，P 上一场景，R 重放当前场景，空格暂停/继续。
 cd /home/ubuntu20/CodeMujoco/hammering-task
 conda activate hammer
 MUJOCO_GL=glfw python -m visualization.replay_regrasp \
-  --trace weight/hammer_rl/vlm_grasp_test/regrasp_20261223_141752/placement.trace.jsonl
+  --trace weight/hammer_rl/vlm_grasp_test/regrasp_20261223_160608/placement.trace.jsonl
 """
 
 import argparse
