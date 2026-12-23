@@ -1,19 +1,19 @@
 # 任务目标
-请严格遵守操作说明文档 `/home/ubuntu20/CodeMujoco/hammering-task/regrasp/运行说明.md` 中“2. 测试流程”与“3. 调用 VLM API 训练并评测”的 `regrasp.evaluate` 评测流程，在离线测试集上运行“VLM 摆放判断 → 必要时调姿搬放 → VLM 结合先验生成抓姿 → 抓取到三击”的完整测试。本轮直接使用已训练的放置网络权重，**不运行** `regrasp.collect` 与 `regrasp.ranker`。
+请严格按 `/home/ubuntu20/CodeMujoco/hammering-task/regrasp/evaluate.py` 的实际评测逻辑（并参考 `/home/ubuntu20/CodeMujoco/hammering-task/regrasp/运行说明.md` 中“2. 测试流程”与“3. 调用 VLM API 训练并评测”的环境与结果说明；若运行说明中关于循环终止条件的表述与 `regrasp/evaluate.py` 源码有出入，一律以 `regrasp/evaluate.py` 当前实现为准，不修改源码），在离线测试集上运行“VLM 摆放判断 → 必要时调姿搬放 → VLM 结合先验生成抓姿 → 抓取到三击”的完整测试。本轮直接使用已训练的放置网络权重，**不运行** `regrasp.collect` 与 `regrasp.ranker`。
 
 本轮测试**不使用任何外部 VLM API**（不使用 `qwen4-max` 或 `vlm_reward/configs/` 下任何配置文件对应的远端接口），而是由你（Codex，在 `6.3 astra high` 模式下）直接作为 VLM API 的本地替代品完成全部推理。
 
 固定输入数据路径：
 - **先验知识库**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/prior_dataset/v1/prior_knowledge.jsonl`
-- **离线测试集源缓存**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/test_v1_45_light.npz`（当前评测环境为 hammer-1，`regrasp.evaluate` 自动只取其中 15 个 hammer-1 `eval` 场景）
+- **离线测试集源缓存**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/test_v1_45_light.npz`（按原始顺序评测 hammer-1、hammer-2、hammer-3 的全部 `eval` 放置场景）
 - **放置网络权重**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/regrasp/placement.pt`
 - **重拍运行依赖**：`weight/local_runtime`（AnyGrasp SDK 与授权）及 `weight/pretrained_weights/anygrasp/checkpoint_detection.tar`
 
-每个场景按以下闭环执行（默认 `--max-adjustments 2`）：
+每个场景按 `regrasp/evaluate.py` 的实际闭环逻辑执行（默认 `--max-adjustments 2`）：
 1. VLM 读取当前场景深度图、AnyGrasp 候选、夹爪信息与先验，**先判断当前摆放是否适合抓取**（`placement_assessment`）。
-2. 判为 `conditional` / `poor`（不适合直接抓取）时，VLM 生成推荐的工具与支架接触点（`placement_contacts`），`placement.pt` 网络据此回归确定的目标放置位姿 `T_SO`，夹爪临时抓起工具并搬放到该目标位姿；搬放后重拍并调用 AnyGrasp 权重重新生成候选，回到第 1 步再次判断。
-3. 判为 `good` 时，基于当前（初始缓存或重拍得到的）AnyGrasp 候选，沿用现有测试流程：VLM 总结候选抓姿规律并结合先验知识库生成最终抓姿（`grasp_selection`），执行正式抓取、抬升和三次敲击。
-4. 调姿次数耗尽仍未判为 `good`，或无可行搬放方案时，该场景结束并按失败计入指标。
+2. 判为 `conditional` / `poor` 且已调姿次数未达上限（`< --max-adjustments`）时，VLM 生成推荐的工具与支架接触点、临时握点与支撑偏好（`placement_contacts`），`placement.pt` 网络据此回归目标放置位姿 `T_SO`，规划筛选可行搬放方案。若存在可行方案，夹爪临时抓起工具并尝试搬放到最优目标位姿（`action="MOVE"`）；当搬放结果为 `placed` 或 `trial_failed` 且重拍后 AnyGrasp 成功生成新候选时，回到第 1 步再次判断。
+3. 当本轮判为 `good`、调姿次数耗尽（达到 `--max-adjustments` 仍非 `good`）或本轮无可行搬放方案（`feasible_moves == 0`）时，均跳出调姿循环并直接进入正式抓取：基于当前（初始缓存或最近一次重拍得到的）AnyGrasp 候选，VLM 总结候选抓姿规律并结合先验知识库生成最终抓姿（`grasp_selection`），执行正式抓取、抬升和三次敲击（`action="DIRECT"`，`reason="formal"`）。
+4. 仅当搬放阶段出现异常（`move_result` 为 `dropped` / `unsupported` / `unstable`）或搬放后重拍未检测到可用候选（`no_candidates`）时，该场景提前终止，不调用 `grasp_selection` 也不执行正式抓取，直接按对应 `reason` 结束并计入失败。
 
 本次测试共有三类 VLM 调用节点，全部经由 `vlm_reward/api_client.py` 的 `design()` 串行发出（单场景 2～6 次，全部在对应的 MuJoCo 物理执行之前完成）：
 
@@ -21,7 +21,7 @@
 |---|---|---|
 | `placement_assessment` | `regrasp/evaluate.py` 的 `assess()` | 每轮开始 1 次，单场景最多 3 轮 |
 | `placement_contacts` | `regrasp/evaluate.py` 的 `recommend()` | 评估为 `conditional`/`poor` 且调姿未达上限，单场景最多 2 次 |
-| `grasp_selection` | `hammer_rl/vlm_grasp_selection.py` 的 `generate_grasps(..., concurrency=1)` | 某轮评估为 `good` 时 1 次 |
+| `grasp_selection` | `hammer_rl/vlm_grasp_selection.py` 的 `generate_grasps(..., concurrency=1)` | 跳出调姿循环进入正式抓取时 1 次（评估为 `good`、调姿次数耗尽或无可行搬放方案）；搬放/重拍阶段提前终止时为 0 次 |
 
 - **摆放判断**（`placement_assessment`）：输入 `anygrasp_candidates`、`depth_camera`、`retrieved_priors`、`candidate_extra_depth_m`、`auxiliary_info.gripper`、`reference_image_counts`；输出 `placement_suitability`（`good`/`conditional`/`poor`）、`prior_refs`、`placement_reasons`、`visual_limitations`。
 - **接触点推荐**（`placement_contacts`）：在上述输入外额外注入 `assessment`、`tool`、`scene` 与 `placement.pt` 中保存的 `contact_examples`；输出 `temporary_ids`、`desired_support` 与 `contacts`（每套含 `kind` 及 `head_object`、`head_support`、`handle_object`、`handle_support`）。
@@ -62,7 +62,7 @@
    - 各节点输出浮点数最多保留 4 位小数，严禁输出 `NaN`/`Infinity`。
 
 3. **严格锁定运行命令、参数与输出路径（严禁篡改或多次重跑调优）**：
-   - 严格按照下列命令结构运行（在 `regrasp/运行说明.md` 评测命令基础上，仅去掉 `--scene-id 0` 以评测全部 hammer-1 场景、跳过 `--vlm-config` 与交互式 `OPENAI_BASE_URL`/`OPENAI_API_KEY` 输入改用 `CODEX_VLM_SOCKET`，并将测试集副本与输出放入独立运行目录）：
+   - 严格按照下列命令结构运行（在 `regrasp/运行说明.md` 评测命令基础上，仅去掉 `--scene-id 0` 并指定 `--episodes 0` 以评测全部型号的所有 `eval` 场景、跳过 `--vlm-config` 与交互式 `OPENAI_BASE_URL`/`OPENAI_API_KEY` 输入改用 `CODEX_VLM_SOCKET`，并将测试集副本与输出放入独立运行目录）：
 
 ```bash
 cd /home/ubuntu20/CodeMujoco/hammering-task
@@ -89,7 +89,7 @@ python -u -m regrasp.evaluate \
    - 离线测试属于**单次开环零样本测试**：严禁根据 MuJoCo 仿真结果反过来重新调整摆放判断、接触点或抓姿，或挑选最优运行结果；所有结果文件（`placement.csv`、`placement.trace.jsonl`）必须由 `regrasp.evaluate` 原生落盘，严禁手写或篡改。
 
 4. **最小化 API 替换边界（复用已内置的套接字拦截，严禁再改项目代码）**：
-   - 项目已完成最小修改：`vlm_reward/api_client.py` 的 `design()` 检测到 `CODEX_VLM_SOCKET` 时进入 `_local_response()`（内置 `threading.Lock` 串行互斥与 `jsonschema` 校验，不创建 OpenAI 客户端）；`regrasp/evaluate.py` 与 `hammer_rl/vlm_grasp_selection.py` 在设置 `CODEX_VLM_SOCKET` 时跳过读取 `vlm_reward/configs/*.yaml`；`regrasp/evaluate.py` 自动只评测 hammer-1 场景。
+   - 项目已完成最小修改：`vlm_reward/api_client.py` 的 `design()` 检测到 `CODEX_VLM_SOCKET` 时进入 `_local_response()`（内置 `threading.Lock` 串行互斥与 `jsonschema` 校验，不创建 OpenAI 客户端）；`regrasp/evaluate.py` 与 `hammer_rl/vlm_grasp_selection.py` 在设置 `CODEX_VLM_SOCKET` 时跳过读取 `vlm_reward/configs/*.yaml`；`regrasp/evaluate.py` 根据每个场景的 `hammer_model_id` 使用对应的仿真环境。
    - **本次执行无需修改任何项目源码**，严禁改动 `regrasp/`、`hammer_rl/`、`vlm_reward/` 中的任何规划、几何转换、仿真或评估逻辑。
 
 ---
@@ -126,7 +126,7 @@ python -u -m regrasp.evaluate \
 评估结束后，输出如下固定格式的审计记录：
 - `执行命令`：实际运行的完整命令（确认未读取 `vlm_reward/configs`，也未设置外部 API 密钥）
 - `输出目录与生成文件清单`：确认 `$vlm_test_dir` 下 `test_v1_45_light.npz`、`placement.csv`、`placement.trace.jsonl` 三项输出完整且命名未改
-- `VLM 逐场景推理摘要`：每个 `root_scene_id` 各轮的 `placement_suitability`、`action`（`MOVE`/`DIRECT`/`STOP`）、调姿时选中的 `goal_id`/`candidate_id` 与 `move_result`、最终 `formal_candidate_id` 与结束原因 `reason`
+- `VLM 逐场景推理摘要`：每个 `root_scene_id` 各轮的 `placement_suitability`、`action`（`MOVE`/`DIRECT`）、调姿时选中的 `goal_id`/`candidate_id` 与 `move_result`、最终 `formal_candidate_id`（如有）与结束原因 `reason`（`formal` 或 `dropped`/`unsupported`/`unstable`/`no_candidates`）
 - `合规性声明`：本次实际读取过的项目文件完整清单（证明未读取 `.npz` 真值、`$vlm_test_dir/tmp*`、`/tmp/hammer_vlm_*`、历史测试目录、`weight/regrasp/` 训练产物及先验库原始 Episode/统计文件，且未使用启发式脚本代答；注明全部 `local_*` 响应均由本地 Codex `6.3 astra high` 生成）
 - `最终离线测试指标`：`placement.csv` 中的 `task_success_percent`、`lift_success_percent`、`grasp_before_swing_percent`、`valid_strike_percent`、`mean_force_N`，以及 `placement.trace.jsonl` 中各场景的 `task_success`、`hit_count` 与三次敲击命中/冲量
 

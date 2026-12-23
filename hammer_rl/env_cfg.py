@@ -58,8 +58,8 @@ def hammer_mujoco_cfg(opt):
         ccd_iterations=opt.ccd_iterations, gravity=tuple(opt.gravity), disableflags=("multiccd",))
 
 
-def _attach_scene(spec: mujoco.MjSpec, hammer_head_extra_mass=0.0) -> None:
-    source = hammer_scene_spec(SCENE, hammer_head_extra_mass)
+def _attach_scene(spec: mujoco.MjSpec, hammer_head_extra_mass=0.0, hammer_model_id=1) -> None:
+    source = hammer_scene_spec(SCENE, hammer_head_extra_mass, hammer_model_id)
     source.compile()
     spec.modelname = source.modelname
     spec.option = source.option
@@ -69,7 +69,7 @@ def _attach_scene(spec: mujoco.MjSpec, hammer_head_extra_mass=0.0) -> None:
 
 
 def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/reset_bank_ab_256.npz",
-                 num_envs=128, split="train", seed=42,
+                 hammer_model_id=1, num_envs=128, split="train", seed=42,
                  training=True, reward_recipe=None, record_shaping_scores=False) -> HammerEnvCfg:
     # 使用总场景编译后的物理步长。
     model = mujoco.MjModel.from_xml_path(str(SCENE))
@@ -123,7 +123,8 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
     cfg = HammerEnvCfg(data_file=str(data_file), split=split, seed=seed, randomize_physics=True,
         reward_recipe=loaded_recipe, record_shaping_scores=loaded_recipe is None or record_shaping_scores,
         scene=SceneCfg(num_envs=num_envs, sensors=sensors,
-            spec_fn=partial(_attach_scene, hammer_head_extra_mass=hammer_head_extra_mass)),
+            spec_fn=partial(_attach_scene, hammer_head_extra_mass=hammer_head_extra_mass,
+                            hammer_model_id=hammer_model_id)),
         sim=SimulationCfg(nconmax=128, njmax=1024, contact_sensor_maxmatch=128,
                           mujoco=hammer_mujoco_cfg(opt)),
         decimation=decimation, episode_length_s=decimation * opt.timestep,

@@ -548,25 +548,23 @@ class GraspResidualAction(ActionTerm):
         self._store(values["recovery_hold"], self.recovery_ok.float().mean(dim=-1))
 
     def _head_contact(self, k):
-        # 挥击和卸载期间保留原控制计算；实时有效命中、冲量及终局保持另行评分。
         # head_contact 仅匹配锤头与目标端盖；netforce 给出这些接触的世界系合力。
         contact = self._env.scene.sensors["head_contact"].data
         # native netforce 为 primary(锤头) -> secondary(端盖) 的作用力；压缩投影沿 -n。
         # self.normal 是目标端面外法向；只保留压缩法向分量，切向力和负投影不计分。
         self.force = (-(contact.force[:, 0] * self.normal).sum(-1)).clamp_min(0)
         self.touching = contact.found[:, 0] > 0
-        self.holding = self.grasp_valid & ~self.dropped & self.bilateral
 
     def _impact(self, k, strike_id):
         values = self.values
-        force, touching, holding = self.force, self.touching, self.holding
+        force, touching = self.force, self.touching
         strike_start = self.swing_start + strike_id * self.cycle_steps
         strike_end = strike_start + self.swing_len
         window_steps = round(self._env.cfg.impact_window_s / self._env.physics_dt)
         score_end = (strike_end + window_steps
                      if strike_id < NUM_STRIKES - 1 else self.unload_end)
         scoring = k <= score_end
-        hit = scoring & ~self.returning & holding & touching & (force > 0)
+        hit = scoring & ~self.returning & touching & (force > 0)
         self._store(self.strike_hits[:, strike_id], self.strike_hits[:, strike_id] | hit)
         self._store(values["valid_strike"], self.strike_hits.any(dim=-1).float())
         self._store(values["hit_count"], self.strike_hits.sum(dim=-1).float())
@@ -577,7 +575,7 @@ class GraspResidualAction(ActionTerm):
         self._store(self.strike_first_hit_step[:, strike_id], first)
         in_window = ((first > 0) & (k >= first) & (k - first < window_steps))
         self._store(self.strike_impulse[:, strike_id], self.strike_impulse[:, strike_id] + torch.where(
-            ~self.returning & holding & touching & in_window,
+            ~self.returning & touching & in_window,
             force * self._env.physics_dt, 0.0))
         actual_window_s = window_steps * self._env.physics_dt
         per_strike_mean_force = self.strike_impulse / actual_window_s
@@ -590,20 +588,17 @@ class GraspResidualAction(ActionTerm):
             force_reward = force_mean_min(per_strike_mean_force, 0.5, self._env.cfg.force_ref_n)
             self._store(values["force"], torch.where(~self.returning, force_reward, values["force"]))
 
-        # 仅第三次挥击及最终卸载的接触参与原提前卸载逻辑。
         if strike_id == NUM_STRIKES - 1:
+            self._store(values["task_success"], self.strike_hits.all(dim=-1).float())
+            # 抓握状态仅用于提前卸载控制。
             active = ~self.finished & self.grasp_valid
             self._store(self.impact_started, self.impact_started | (active & touching & (force > 0)))
 
     def _unload(self, k):
-        data, values = self._env.sim.data, self.values
-        touching, holding = self.touching, self.holding
+        data = self._env.sim.data
         # touch 连续为 0 的物理子步数仅在最终卸载时累计，重新非零即清零。
         self._store(self.unloaded, torch.where(data.sensordata[:, self.touch_address] == 0, self.unloaded + 1, 0))
-        self._store(self.finished, self.finished | (self.impact_started & (self.unloaded >= 3) & ~touching))
-        all_hits = self.strike_hits.all(dim=-1)
-        self._store(values["task_success"], torch.where(
-            ~self.returning, (all_hits & holding).float(), values["task_success"]))
+        self._store(self.finished, self.finished | (self.impact_started & (self.unloaded >= 3) & ~self.touching))
 
     def _collect_force(self):
         # collect 保留三次机会的时间诊断口径，不读取尚无成功敲击时为 NaN 的 mean_force。

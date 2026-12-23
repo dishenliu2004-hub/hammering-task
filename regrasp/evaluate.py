@@ -103,26 +103,30 @@ def install(env, arrays, snapshot, *, reset=False):
 def scenes(args):
     with np.load(args.data_file) as bank:
         source = dict(bank)
-    # 评测环境按 hammer-1 编译，混合测试集只取 hammer-1 根场景。
-    roots = np.flatnonzero((source["split"] == (args.split == "eval")) & (source["hammer_model_id"] == 1))
+    roots = np.flatnonzero(source["split"] == (args.split == "eval"))
     if args.scene_id is not None:
         roots = roots[roots == args.scene_id]
     roots = roots[:args.episodes or None].tolist()
     if not roots:
-        raise SystemExit("没有可评测的 hammer-1 场景")
+        raise SystemExit("没有可评测的场景")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=args.output.parent) as directory:
         snapshot = Path(directory) / "scene.npz"
-        np.savez(snapshot, **single_scene(source, roots[0]))
-        cfg = make_env_cfg(float(source["hammer_head_extra_mass"]), data_file=snapshot,
-                           num_envs=1, split=args.split, seed=args.seed, training=False)
-        cfg.randomize_physics = cfg.auto_reset = False
-        cfg.events.pop("physics")
-        env = ManagerBasedRlEnv(cfg, device=args.device)
+        envs = {}
+        model_ids, first = np.unique(source["hammer_model_id"][roots], return_index=True)
         try:
-            yield env, snapshot, ((root, single_scene(source, root)) for root in roots)
+            for hammer_id, index in zip(model_ids.tolist(), first):
+                np.savez(snapshot, **single_scene(source, roots[index]))
+                cfg = make_env_cfg(float(source["hammer_head_extra_mass"]), data_file=snapshot,
+                                   hammer_model_id=hammer_id, num_envs=1, split=args.split,
+                                   seed=args.seed, training=False)
+                cfg.randomize_physics = cfg.auto_reset = False
+                cfg.events.pop("physics")
+                envs[hammer_id] = ManagerBasedRlEnv(cfg, device=args.device)
+            yield envs, snapshot, ((root, single_scene(source, root)) for root in roots)
         finally:
-            env.close()
+            for env in envs.values():
+                env.close()
 
 
 def execute(env, decision):
@@ -186,11 +190,8 @@ def episode(env, args, snapshot, bank, network, rounds):
         log = dict(assessment=assessment, candidates=len(candidates),
                    start_time=float(env.sim.data.time[0]), action="STOP")
         rounds.append(log)
-        if assessment["placement_suitability"] == "good":
-            direct(env, args, snapshot, log)
-            return "formal", len(tried)
-        if len(tried) >= args.max_adjustments:
-            return "budget_exhausted", len(tried)
+        if assessment["placement_suitability"] == "good" or len(tried) >= args.max_adjustments:
+            break
 
         recommendation = recommend(network[1]["examples"])
         poses = predict(network, recommendation["contacts"])
@@ -200,11 +201,14 @@ def episode(env, args, snapshot, bank, network, rounds):
         log.update(T_SO=np.linalg.solve(g.support, g.hammer).tolist(), recommendation=recommendation,
                    predicted_T_SO=poses.tolist(), feasible_moves=len(pairs))
         if not pairs:
-            return ("no_move" if grips else "no_temporary_grasp"), len(tried)
+            break
         tried.append(pairs[0])
         bank, reason = adjust(env, g, pairs[0], log, bank, snapshot)
         if bank is None:
             return reason, len(tried)
+
+    direct(env, args, snapshot, log)
+    return "formal", len(tried)
 
 
 def compare(path, rows):
@@ -232,8 +236,9 @@ def main():
     args = parser.parse_args()
     network = load(args.checkpoint) if args.max_adjustments else None
     rows = []
-    with scenes(args) as (env, snapshot, roots), args.output.with_suffix(".trace.jsonl").open("w") as trace:
+    with scenes(args) as (envs, snapshot, roots), args.output.with_suffix(".trace.jsonl").open("w") as trace:
         for root, arrays in roots:
+            env = envs[int(arrays["hammer_model_id"][0])]
             install(env, arrays, snapshot, reset=True)
             rounds = []
             reason, count = episode(env, args, snapshot, arrays, network, rounds)
