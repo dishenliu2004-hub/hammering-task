@@ -1,6 +1,6 @@
 # OmniPicker-3（OP3 P0）单自由度平行夹爪特性
 
-结合 `auxiliary_info.gripper`（如提供）与下述来自官方建模仓库 `AgibotTech/agilink_omnipicker_3_description`（`OP3_P0_URDF_EC.urdf`、`scripts/gripper_control.py`）及本项目 MuJoCo 仿真模型 `assets/grippers/omnipicker-3/omnipicker-3.xml` 的物理机构事实，理解 OmniPicker-3 的几何尺寸、主被动关节、限位、力传递机制与抓取约束。
+请先读取随请求提供的夹爪结构说明图 `data/gripper_picture/omnipicker3.png` 的内容（图 A 标注 `base_link`、`link1` 与第 1 侧 `+Y` / 第 2 侧 `-Y` 各连杆及闭环参考点，图 B 标注唯一主动移动副 `joint1`、被动铰链、固定连接 `joint15`/`joint25`、闭环销 `connect` 约束及全关节无弹簧配置；图中左右位置仅用于辨认结构，不代表任务图像中的固定方向），结合 `auxiliary_info.gripper`（如提供）与下述来自官方建模仓库 `AgibotTech/agilink_omnipicker_3_description`（`OP3_P0_URDF_EC.urdf`、`scripts/gripper_control.py`）及本项目 MuJoCo 仿真模型 `assets/grippers/omnipicker-3/omnipicker-3.xml` 的物理机构事实，辅助理解 OmniPicker-3 夹爪的几何尺寸、主被动关节、限位、力传递机制与抓取约束。
 
 ---
 

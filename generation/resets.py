@@ -8,6 +8,8 @@ from tensordict import TensorDict
 from mjlab.managers.event_manager import RecomputeLevel, requires_model_fields
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_conjugate, quat_mul
 
+from .grippers import GRIPPERS, OMNIPICKER, PREGRASP_DISTANCE
+
 STATE_FIELDS = ("qpos", "qvel", "act", "ctrl", "mocap_pos", "mocap_quat", "eq_active",
                 "qfrc_applied", "xfrc_applied", "qacc_warmstart")
 FINGER_GEOMS = tuple(f"gripper_hand_{side}_fingertip_{part}"
@@ -26,6 +28,7 @@ def initialize_task(env):
     model = env.sim.mj_model
     ids = torch.arange(env.num_envs, device=env.device)
     scene_mask = (bank["split"] == (env.cfg.split == "eval")) | (env.cfg.split == "all")
+    scene_mask &= bank["hammer_model_id"] == env.cfg.hammer_model_id
     task = SimpleNamespace(bank=bank, best_candidate=best_candidate, scene_id=ids * 0, candidate_id=ids * 0,
         seed_pos=torch.zeros((env.num_envs, 3), device=env.device),
         seed_quat=torch.zeros((env.num_envs, 4), device=env.device),
@@ -33,26 +36,27 @@ def initialize_task(env):
         sampling_weights=scene_mask.float(),
         selection=None, hammer_id=model.body("hammer_Object").id,
         head_center=model.site("hammer_head_center").pos.copy(),
-        spring_joint_ids=torch.tensor([model.joint(f"gripper_hand_{side}2_joint").id
-                                       for side in ("narrow", "wide")], device=env.device),
         mocap_id=int(model.body_mocapid[model.body("gripper_mount").id]),
         base_qadr=int(model.joint("gripper_base_free").qposadr[0]),
         base_vadr=int(model.joint("gripper_base_free").dofadr[0]),
         finger_ids=torch.tensor([model.geom(name).id for name in FINGER_GEOMS], device=env.device),
         nominal_mass=torch.as_tensor(model.body_mass.copy(), dtype=torch.float32, device=env.device),
         nominal_inertia=torch.as_tensor(model.body_inertia.copy(), dtype=torch.float32, device=env.device),
-        nominal_friction=torch.as_tensor(model.geom_friction.copy(), dtype=torch.float32, device=env.device),
-        nominal_stiffness=torch.as_tensor(model.jnt_stiffness.copy(), dtype=torch.float32, device=env.device))
-    task.finger_qadr = torch.tensor([int(model.joint(i).qposadr[0]) for i in range(model.njnt)
-                                   if model.joint(i).name.startswith("gripper_hand_")], device=env.device)
-    task.finger_vadr = torch.tensor([int(model.joint(i).dofadr[0]) for i in range(model.njnt)
-                                   if model.joint(i).name.startswith("gripper_hand_")], device=env.device)
+        nominal_friction=torch.as_tensor(model.geom_friction.copy(), dtype=torch.float32, device=env.device))
+    if env.cfg.gripper == OMNIPICKER:
+        task.spring_joint_ids = torch.tensor([model.joint(f"gripper_hand_{side}2_joint").id
+                                              for side in ("narrow", "wide")], device=env.device)
+        task.nominal_stiffness = torch.as_tensor(model.jnt_stiffness.copy(), dtype=torch.float32, device=env.device)
+    joints = [model.joint(f"gripper_{name}") for name in GRIPPERS[env.cfg.gripper].joints]
+    task.finger_qadr = torch.tensor([int(j.qposadr[0]) for j in joints], device=env.device)
+    task.finger_vadr = torch.tensor([int(j.dofadr[0]) for j in joints], device=env.device)
     env.hammer = task
     # 构造 observation manager 时只需确定维度；第一次 reset 才写真实初始观测。
-    task.privileged = torch.zeros((env.num_envs, 87), device=env.device)
+    # 34 个公共字段和 37 个特权字段，另加每个手指关节的位置、速度。
+    task.privileged = torch.zeros((env.num_envs, 34 + 2 * len(joints) + 37), device=env.device)
 
 
-@requires_model_fields("geom_friction", "body_mass", "body_inertia", "jnt_stiffness", recompute=RecomputeLevel.set_const)
+@requires_model_fields("geom_friction", "body_mass", "body_inertia", recompute=RecomputeLevel.set_const)
 def randomize_physics(env, env_ids):
     task, model = env.hammer, env.sim.model
     if env_ids is None:  # startup 事件作用于全部世界。
@@ -63,7 +67,14 @@ def randomize_physics(env, env_ids):
     model.body_inertia[env_ids, body] = task.nominal_inertia[body] * scale
     friction = torch.empty((count, 1, 1), device=env.device).uniform_(*env.cfg.friction_range)
     model.geom_friction[env_ids[:, None], task.finger_ids] = task.nominal_friction[task.finger_ids] * friction
-    spring_scale = torch.empty((count, 1), device=env.device).uniform_(*env.cfg.spring_stiffness_range)
+    return env_ids
+
+
+@requires_model_fields("geom_friction", "body_mass", "body_inertia", "jnt_stiffness", recompute=RecomputeLevel.set_const)
+def randomize_omnipicker_physics(env, env_ids):
+    env_ids = randomize_physics(env, env_ids)
+    task, model = env.hammer, env.sim.model
+    spring_scale = torch.empty((len(env_ids), 1), device=env.device).uniform_(*env.cfg.spring_stiffness_range)
     model.jnt_stiffness[env_ids[:, None], task.spring_joint_ids] = (
         task.nominal_stiffness[task.spring_joint_ids] * spring_scale)
 
@@ -71,12 +82,12 @@ def randomize_physics(env, env_ids):
 def pregrasp_position(position, quaternion):
     approach = torch.zeros_like(position)
     approach[:, 2] = 1
-    return position - 0.10 * quat_apply(quaternion, approach)
+    return position - PREGRASP_DISTANCE * quat_apply(quaternion, approach)
 
 
 def public_observation(seed_pos, seed_quat, widths, open_ctrl, *, finger_pos, finger_vel,
                        camera_pos, camera_quat, intrinsics, target_pos, target_quat):
-    """构造特权观测的前 50 维公开字段。"""
+    """构造特权观测中的公开字段。"""
     pregrasp = pregrasp_position(seed_pos, seed_quat)
     return torch.cat((seed_pos, seed_quat, widths[:, None], open_ctrl[:, None],
         pregrasp, seed_quat, finger_pos, finger_vel, camera_pos, camera_quat, intrinsics,

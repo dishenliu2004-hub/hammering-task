@@ -153,9 +153,12 @@ def _extraction_context(episodes, statistics_result, historical_priors, image_ev
         tool, scene, grasp = episode["tool"], episode["scene"], episode["grasp"]
         profile_key = tool["profile_id"]
         if profile_key not in profiles:
+            gripper_id = tool["profile"]["gripper_profile"]["id"]
+            gripper_desc = ("欠驱动双指夹爪" if gripper_id in ("omnipicker", "omnipicker_underactuated_two_finger")
+                            else "单自由度对称平行双指夹爪")
             profiles[profile_key] = dict(
                 profile_ref=len(profiles), object_function="冲击工具", graspable_region="细长握持段",
-                functional_end="偏置冲击功能端", gripper="欠驱动双指夹爪",
+                functional_end="偏置冲击功能端", gripper=gripper_desc,
                 **{key: tool["tool_frame"][key] for key in ("graspable_axis_tool", "task_load_axis_tool")},
                 segment_start_semantic="功能端侧", segment_end_semantic="自由端侧",
                 candidate_extra_depth_m=tool["profile"]["gripper_profile"]["candidate_extra_depth_m"])

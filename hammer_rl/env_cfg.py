@@ -18,6 +18,7 @@ from mjlab.scene import SceneCfg
 from mjlab.sensor import ContactSensorCfg, ContactMatch
 from mjlab.sim import MujocoCfg, SimulationCfg
 
+from generation.grippers import GRIPPERS, OMNIPICKER
 from generation.hammer_generate import SCENE, hammer_scene_spec
 from generation.hammer_geometry import HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY
 from generation.measurements import measured_value
@@ -28,6 +29,8 @@ from generation import observations, rewards, resets, terminations, curriculum
 @dataclass(kw_only=True)
 class HammerEnvCfg(ManagerBasedRlEnvCfg):
     data_file: str = "weight/hammer_rl/reset_bank_ab_256.npz"
+    gripper: str = OMNIPICKER
+    hammer_model_id: int = 1
     split: str = "train"
     reward_recipe: dict | None = None
     record_shaping_scores: bool = True
@@ -58,8 +61,8 @@ def hammer_mujoco_cfg(opt):
         ccd_iterations=opt.ccd_iterations, gravity=tuple(opt.gravity), disableflags=("multiccd",))
 
 
-def _attach_scene(spec: mujoco.MjSpec, hammer_head_extra_mass=0.0, hammer_model_id=1) -> None:
-    source = hammer_scene_spec(SCENE, hammer_head_extra_mass, hammer_model_id)
+def _attach_scene(spec: mujoco.MjSpec, scene, hammer_head_extra_mass, hammer_model_id) -> None:
+    source = hammer_scene_spec(scene, hammer_head_extra_mass, hammer_model_id)
     source.compile()
     spec.modelname = source.modelname
     spec.option = source.option
@@ -69,28 +72,31 @@ def _attach_scene(spec: mujoco.MjSpec, hammer_head_extra_mass=0.0, hammer_model_
 
 
 def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/reset_bank_ab_256.npz",
-                 hammer_model_id=1, num_envs=128, split="train", seed=42,
+                 gripper=OMNIPICKER, hammer_model_id=1, num_envs=128, split="train", seed=42,
                  training=True, reward_recipe=None, record_shaping_scores=False) -> HammerEnvCfg:
-    # 使用总场景编译后的物理步长。
-    model = mujoco.MjModel.from_xml_path(str(SCENE))
+    # 使用所选夹爪和锤子场景的物理步长。
+    scene = GRIPPERS[gripper].scene
+    model = hammer_scene_spec(scene, hammer_head_extra_mass, hammer_model_id).compile()
     opt = model.opt
     action = GraspResidualActionCfg(entity_name="gripper_mount")
     # 一个环境 step 完成一次抓取和敲击尝试。
     decimation = attempt_substeps(
         opt.timestep, action.unload_time, action.recover_time)
 
+    # 只有旧版回勾包络需要逐点采样掌面与锤子的法向力。
+    palm = ()
+    if gripper == OMNIPICKER:
+        palm = (ContactSensorCfg(name="palm_contact",
+            primary=ContactMatch(mode="geom", pattern=("gripper_base_collision_part1", "gripper_base_collision_part2")),
+            secondary=ContactMatch(mode="subtree", pattern="hammer_Object"),
+            fields=("found", "force"), reduce="none", num_slots=128),)
     sensors = (
         # 指面与锤柄接触：抓持判定。
         ContactSensorCfg(name="handle_contact",
             primary=ContactMatch(mode="geom", pattern=resets.FINGER_GEOMS),
             secondary=ContactMatch(mode="body", pattern=HANDLE_COLLISION_BODY),
             fields=("found", "force"), reduce="maxforce", num_slots=2),
-        # 掌面与整个锤子的接触：闭合末帧的严格真包络判定。
-        # 保留 128 个输出槽，逐点判断法向力。
-        ContactSensorCfg(name="palm_contact",
-            primary=ContactMatch(mode="geom", pattern=("gripper_base_collision_part1", "gripper_base_collision_part2")),
-            secondary=ContactMatch(mode="subtree", pattern="hammer_Object"),
-            fields=("found", "force"), reduce="none", num_slots=128),
+        *palm,
         # 锤柄在基座前端支撑面的有效顶靠。
         ContactSensorCfg(name="handle_seat_contact",
             primary=ContactMatch(mode="geom", pattern="gripper_base_collision_part1"),
@@ -103,8 +109,9 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
             fields=("found", "force"), reduce="netforce"),
     )
 
+    physics = resets.randomize_omnipicker_physics if gripper == OMNIPICKER else resets.randomize_physics
     events = {
-        "physics": EventTermCfg(func=resets.randomize_physics, mode="startup" if training else "reset"),
+        "physics": EventTermCfg(func=physics, mode="startup" if training else "reset"),
         "scene": EventTermCfg(func=resets.reset_scene, mode="reset"),
     }
 
@@ -121,9 +128,10 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
                             (2, 3, 10, 5, 3, 2, 5, 30, 20, 30, 20, 100, -30))}
 
     cfg = HammerEnvCfg(data_file=str(data_file), split=split, seed=seed, randomize_physics=True,
+        gripper=gripper, hammer_model_id=hammer_model_id,
         reward_recipe=loaded_recipe, record_shaping_scores=loaded_recipe is None or record_shaping_scores,
         scene=SceneCfg(num_envs=num_envs, sensors=sensors,
-            spec_fn=partial(_attach_scene, hammer_head_extra_mass=hammer_head_extra_mass,
+            spec_fn=partial(_attach_scene, scene=scene, hammer_head_extra_mass=hammer_head_extra_mass,
                             hammer_model_id=hammer_model_id)),
         sim=SimulationCfg(nconmax=128, njmax=1024, contact_sensor_maxmatch=128,
                           mujoco=hammer_mujoco_cfg(opt)),

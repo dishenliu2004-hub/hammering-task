@@ -10,6 +10,7 @@ import numpy as np
 import yaml
 from PIL import Image
 
+from generation.grippers import OP3, add_gripper_argument
 from generation.measurements import mean_strike_force
 from vlm_prior_dataset.retrieve import retrieve_priors
 
@@ -118,6 +119,7 @@ def reflect(config, recipe, feedback_dir, recipe_id, *, knowledge_file, version,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_gripper_argument(parser)
     parser.add_argument("--initial-recipe", type=Path, required=True)
     parser.add_argument("--data-file", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -132,9 +134,10 @@ def main():
 
     config = yaml.safe_load(args.config.read_text())
     output = args.output_dir.resolve()
-    prior_dir = ROOT.parent / "weight/prior_dataset/v1"
+    prior_dir = ROOT.parent / ("weight/prior_dataset/omnipicker3/v1" if args.gripper == OP3
+                               else "weight/prior_dataset/omnipicker/v1")
     recipe_path = args.initial_recipe.resolve()
-    runtime = ["--seed", str(args.seed), "--device", args.device]
+    runtime = ["--seed", str(args.seed), "--device", args.device, "--gripper", args.gripper]
     data_args = ["--data-file", str(args.data_file)]
     recipe_args = [*data_args, "--split", "train", "--reward-recipe", str(recipe_path),
                    "--hammer-head-extra-mass", str(args.hammer_head_extra_mass)]

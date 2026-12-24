@@ -14,17 +14,21 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+from generation.grippers import GRIPPERS, OMNIPICKER, OP3, PREGRASP_DISTANCE, PREGRASP_DURATIONS
+
 ANYGRASP_PY = "/home/ubuntu20/anaconda3/envs/hammer/bin/python"
 
 
 @cache
 def _gripper_response():
-    """复用独立夹爪仿真，按控制量缓存开度、关节角及指尖中心偏移。"""
+    """原 OmniPicker 的独立夹爪稳态标定。"""
     import mujoco
     from generation.hammer_generate import create_simulation, sync_data, write_data
 
-    # 独立夹爪的无接触响应保留闭环连杆、被动弹簧和执行器特性。
-    model = mujoco.MjModel.from_xml_path(str(ROOT / "assets/grippers/omnipicker/ominipicker.xml"))
+    spec = GRIPPERS[OMNIPICKER]
+    model = mujoco.MjModel.from_xml_path(str(spec.xml))
     model.opt.gravity[:] = 0
     model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_CONTACT
     data = mujoco.MjData(model)
@@ -40,22 +44,72 @@ def _gripper_response():
         sync_data(simulation, data)
         width = (data.site("hand_wide_contact_tip").xpos[1]
                  - data.site("hand_narrow_contact_tip").xpos[1])
-        angle = data.qpos[model.joint("hand_narrow1_joint").qposadr[0]]
+        position = data.joint(spec.driver).qpos[0]
         tcp_offset = (data.site("hand_narrow_contact_tip").xpos
                       + data.site("hand_wide_contact_tip").xpos) / 2
-        return width, float(angle), tcp_offset
+        return width, float(position), tcp_offset
 
     return response
 
 
-def grasp_width_to_joint_angle(width):
-    """宽度（米）对应的驱动角度（弧度）、开合指令及指尖中心偏移。"""
+@cache
+def _op3_response():
+    """用场景中的浮动基座和焊接约束重放空载进给，消除重力方向对标定的偏置。"""
+    import mujoco
+    from generation.actions import DT, sampled_progress
+
+    spec = GRIPPERS[OP3]
+    model = mujoco.MjModel.from_xml_path(str(spec.scene))
+    model.opt.gravity[:] = 0
+    model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_CONTACT
+    data = mujoco.MjData(model)
+    home = model.key("gripper_home").id
+    mocap = int(model.body("gripper_mount").mocapid[0])
+    base = data.body("gripper_base_link")
+    dt = model.opt.timestep
+    hold, feed = PREGRASP_DURATIONS
+    progress = sampled_progress(np.arange(1, round(feed / dt) + 1), feed, round(DT / dt))
+    mujoco.mj_resetDataKeyframe(model, data, home)
+    mujoco.mj_forward(model, data)
+    path = data.mocap_pos[mocap] + PREGRASP_DISTANCE * progress[:, None] * base.xmat.reshape(3, 3)[:, 2]
+
+    @cache
+    def response(control):
+        mujoco.mj_resetDataKeyframe(model, data, home)
+        data.actuator("gripper_gripper_actuator").ctrl[0] = control
+        mujoco.mj_step(model, data, nstep=round(hold / dt))
+        for position in path:
+            data.mocap_pos[mocap] = position
+            mujoco.mj_step(model, data)
+        mujoco.mj_forward(model, data)
+        # 指尖转换回夹爪基座坐标系，TCP 和开度取自同一物理帧。
+        tips = np.array([data.site(f"gripper_hand_{side}_contact_tip").xpos for side in ("narrow", "wide")])
+        tips = (tips - base.xpos) @ base.xmat.reshape(3, 3)
+        stroke = data.joint(f"gripper_{spec.driver}").qpos[0]
+        return tips[1, 1] - tips[0, 1], float(stroke), tips.mean(axis=0)
+
+    return response
+
+
+def _solve_opening(width, response):
     from scipy.optimize import brentq
 
-    response = _gripper_response()
     control = brentq(lambda value: response(value)[0] - width, 0.0, 1.0, xtol=1e-5)
-    _, angle, tcp_offset = response(control)
-    return angle, control, tcp_offset.copy()
+    _, position, tcp_offset = response(control)
+    return position, control, tcp_offset.copy()
+
+
+def grasp_width_to_joint_angle(width):
+    """原 OmniPicker 稳态驱动角（rad）、开合指令及 TCP。"""
+    return _solve_opening(width, _gripper_response())
+
+
+def grasp_width_to_op3_stroke(width):
+    """OP3 从 home 到进给末帧的滑块位置（m）、开合指令及同帧 TCP。"""
+    return _solve_opening(width, _op3_response())
+
+
+_OPENING = {OMNIPICKER: grasp_width_to_joint_angle, OP3: grasp_width_to_op3_stroke}
 
 
 @contextmanager
@@ -153,7 +207,7 @@ def _run_anygrasp(input_path, output_path, *, apply_nms=True, allow_empty=False)
 
 
 def generate_grasps(model, data, frame, *, full_scene=False, workspace_bounds=None,
-                    convert_first=True, apply_nms=True, allow_empty=False):
+                    convert_first=True, apply_nms=True, allow_empty=False, gripper=OP3):
     from generation.hammer_geometry import graspable_handle_vertices, hammer_vertices
 
     points, colors = frame["points"], frame["colors"]
@@ -189,12 +243,12 @@ def generate_grasps(model, data, frame, *, full_scene=False, workspace_bounds=No
     # 返回的全部候选使用世界坐标；原始平移参考点不在这里叠加抓取深度。
     grasps["translations"] = grasps["translations"] @ frame["camera_rot"].T + frame["camera_pos"]
     grasps["rotations"] = frame["camera_rot"] @ grasps["rotations"]
-    return grasps, candidate_to_mount(grasps, 0) if convert_first else None
+    return grasps, candidate_to_mount(grasps, 0, gripper=gripper) if convert_first else None
 
 
-def candidate_to_mount(grasps, i, *, extra_depth=0.03):
+def candidate_to_mount(grasps, i, *, extra_depth=0.03, gripper=OP3):
     """复用同一开度标定与 mount/TCP 转换；候选输入为世界坐标。"""
-    _, gripper_open_ctrl, tcp_offset = grasp_width_to_joint_angle(grasps["widths"][i])
+    _, gripper_open_ctrl, tcp_offset = _OPENING[gripper](grasps["widths"][i])
 
     grasp_rot = grasps["rotations"][i]
     mount_rot = Rotation.from_matrix(grasp_rot) * Rotation.from_euler("y", np.pi / 2)
@@ -202,7 +256,7 @@ def candidate_to_mount(grasps, i, *, extra_depth=0.03):
     mount_pos = (grasps["translations"][i] + grasps["depths"][i] * grasp_rot[:, 0]
                  - mount_rot.apply(tcp_offset))
     mount_pos += extra_depth * grasp_rot[:, 0]  # 沿接近方向额外深入 30 mm，只在此转换时叠加。
-    pregrasp_pos = mount_pos - 0.10 * grasp_rot[:, 0]
+    pregrasp_pos = mount_pos - PREGRASP_DISTANCE * grasp_rot[:, 0]
 
     return {
         "pregrasp_pos": pregrasp_pos,

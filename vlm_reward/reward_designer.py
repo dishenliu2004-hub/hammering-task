@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+from generation.grippers import GRIPPERS, OP3, add_gripper_argument
 from mapping.export_mapping import build_mapping_inputs
 from visualization.keypoint_preview import contactpose_images
 
@@ -30,6 +31,7 @@ def _validate_design(result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_gripper_argument(parser)
     parser.add_argument("--hand-image", type=Path, required=True, help="人手抓锤照片文件或仅包含照片的目录")
     parser.add_argument("--data-file", type=Path,
                         default=ROOT.parent / "weight/hammer_rl/reset_bank_v1_256.npz")
@@ -47,14 +49,18 @@ def main():
     output = args.output_dir.resolve()
     mapping_path = output / "mapping.json"
     recipe_path = output / "reward_v1.json"
-    evidence, heatmap = build_mapping_inputs(data_file)
+    evidence, heatmap = build_mapping_inputs(data_file, gripper_xml=GRIPPERS[args.gripper].xml)
     auxiliary_info = {k: evidence[k] for k in AUXILIARY_KEYS if k in evidence}
     contact_images = [image_input(image) for image in contactpose_images(evidence, heatmap)]
-    reference_counts, images = reward_reference_inputs(args.hand_image, contact_images)
+    gripper_image = ("gripper_picture/omnipicker3.png" if args.gripper == OP3
+                     else "gripper_picture/omnipicker.png")
+    reference_counts, images = reward_reference_inputs(args.hand_image, contact_images, gripper_image=gripper_image)
     context = {"task_id": "hammer", "description": args.description, "signals": SIGNALS,
                "math_functions": sorted(MATH), "auxiliary_info": auxiliary_info,
                "reference_image_counts": reference_counts}
-    prompt = (ROOT / "prompts/gripper_characteristics.md").read_text(encoding="utf-8")
+    gripper_prompt = ("prompts/omnipicker-3_characteristics.md" if args.gripper == OP3
+                      else "prompts/gripper_characteristics.md")
+    prompt = (ROOT / gripper_prompt).read_text(encoding="utf-8")
     prompt += "\n\n" + (ROOT / config["prompt"]).read_text(encoding="utf-8")
     prompt += "\n\n" + (ROOT / "prompts/reward_program.md").read_text(encoding="utf-8")
     result, response_id = design(config, prompt, context, images,
@@ -76,7 +82,7 @@ def main():
     with np.load(data_file) as bank:
         extra_mass = float(bank["hammer_head_extra_mass"])
     subprocess.run([sys.executable, "-m", "vlm_reward.reward_evolution",
-                    "--initial-recipe", str(recipe_path),
+                    "--initial-recipe", str(recipe_path), "--gripper", args.gripper,
                     "--data-file", str(data_file), "--output-dir", str(output), "--config", str(args.config),
                     "--total-iterations", str(args.total_iterations),
                     "--hammer-head-extra-mass", str(extra_mass),

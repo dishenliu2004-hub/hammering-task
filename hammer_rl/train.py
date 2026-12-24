@@ -10,13 +10,16 @@ import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import torch
 from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
+from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 
-from .collection import HammerTrainingEnv
+from .collection import HammerTrainingEnv, hammer_groups
 from .env_cfg import make_env_cfg
 from generation.curriculum import SGS_PARAMS
+from generation.grippers import add_gripper_argument
 from generation.resets import restore_start
 from generation.measurements import mean_strike_force
 from .rl_cfg import ROLLOUT_STEPS, ppo_cfg
@@ -24,16 +27,64 @@ from .rl_cfg import ROLLOUT_STEPS, ppo_cfg
 
 class _SgsRunner(MjlabOnPolicyRunner):
     def save(self, path, infos=None):
-        term = (
-            self.env.unwrapped.curriculum_manager
-            .get_term_cfg("scene_sgs").func
-        )
-        infos = {**(infos or {}), "scene_sgs": term.state_dict()}
-        super().save(path, infos=infos)
+        states = {h: term.state_dict() for h, term in self.env.curricula.items()}
+        super().save(path, infos={**(infos or {}), "scene_sgs": states})
 
 
-class _TrainingVecEnv(RslRlVecEnvWrapper):
-    """将异步完成的单动作尝试整理成原生 runner 的 N 行采样批次。"""
+def _training_groups(args, config):
+    with np.load(args.data_file) as bank:
+        ids = bank["hammer_model_id"]
+        if config["split"] == "train":
+            ids = ids[bank["split"] == 0]
+    seed = args.seed
+    for model_id, _, n in hammer_groups(ids, args.num_envs):
+        if n:
+            cfg = make_env_cfg(args.hammer_head_extra_mass, data_file=args.data_file,
+                gripper=config["gripper"], hammer_model_id=model_id, num_envs=n,
+                split=config["split"], seed=seed, reward_recipe=args.reward_recipe)
+            cfg.curriculum["scene_sgs"].params = config["scene_sgs"]
+            yield HammerTrainingEnv(cfg, device=args.device)
+            # mjlab 设置全局随机种子，后续型号沿用同一随机序列。
+            seed = None
+
+
+class _TrainingVecEnv(VecEnv):
+    """各锤子独立仿真和 SGS，按型号顺序合并成一个 PPO 向量环境。"""
+
+    def __init__(self, groups):
+        self.groups = [RslRlVecEnvWrapper(env) for env in groups]
+        first = self.groups[0]
+        self.cfg, self.device = first.cfg, first.device
+        self.num_actions, self.max_episode_length = first.num_actions, first.max_episode_length
+        self.num_envs = sum(group.num_envs for group in self.groups)
+        self.curricula = {
+            group.cfg.hammer_model_id: group.unwrapped.curriculum_manager.get_term_cfg("scene_sgs").func
+            for group in self.groups
+        }
+
+    @property
+    def unwrapped(self):
+        return self
+
+    @property
+    def common_step_counter(self):
+        return self.groups[0].unwrapped.common_step_counter
+
+    @common_step_counter.setter
+    def common_step_counter(self, value):
+        for group in self.groups:
+            group.unwrapped.common_step_counter = value
+
+    def get_observations(self):
+        return torch.cat([group.get_observations() for group in self.groups])
+
+    def reset(self):
+        for group in self.groups:
+            group.reset()
+
+    def close(self):
+        for group in self.groups:
+            group.close()
 
     def bind_algorithm(self, alg):
         self.alg = alg
@@ -46,7 +97,7 @@ class _TrainingVecEnv(RslRlVecEnvWrapper):
             self.alg.transition = self.second_batch[0]
             return self.alg.transition.actions
         # 新一轮按物理世界顺序派发，上一批结果按样本顺序交给 runner。
-        obs = self.get_observations().clone()
+        obs = self.get_observations()
         # 每轮采样前更新统计，随后冻结至本轮 PPO 优化结束。
         for model in (self.alg.actor, self.alg.critic):
             model.obs_normalizer.train()
@@ -60,63 +111,27 @@ class _TrainingVecEnv(RslRlVecEnvWrapper):
             self.second_batch = None
             return result
 
-        env = self.unwrapped
-        caller = torch.cuda.current_stream(self.device)
-        env._stream.wait_stream(caller)
-        with torch.cuda.stream(env._stream):
-            first, self.second_batch = self._collect(actions)
-        caller.wait_stream(env._stream)
-        self.alg.transition, result = first
-        return result
-
-    def _collect(self, actions):
-        env, n = self.unwrapped, self.num_envs
+        n = self.num_envs
         size = ROLLOUT_STEPS * n
-        worlds = env._all_envs
-        slots = worlds.clone()
         post_reset = self.alg.transition.observations.new_empty(size)
         rewards = torch.empty(size, device=self.device)
         metrics = {name: torch.empty_like(rewards) for name in self.cfg.metrics}
-        source_types = env.hammer.bank["source_type"]
-        placements = torch.empty_like(rewards, dtype=source_types.dtype)
-        curriculum_logs = []
+        placements = torch.empty(size, dtype=torch.long, device=self.device)
+        curriculum_logs = [{} for _ in range(ROLLOUT_STEPS)]
         sample_groups = [[] for _ in range(ROLLOUT_STEPS)]
         sample_groups[0].append(copy(self.alg.transition))
-        waiting = []
-        env.start_attempts(worlds, actions)
-        started, completed = n, 0
-        while completed < size:
-            ids, reward, scores = env.advance()
-            rows = slots[ids]
-            rewards[rows] = reward
-            placements[rows] = source_types[env.hammer.scene_id[ids]]
-            for name, value in scores.items():
-                metrics[name][rows] = value
-            completed += len(ids)
-            obs, extras = self.env.reset(env_ids=ids)
-            obs = TensorDict(obs, batch_size=[n])[ids]
-            post_reset[rows] = obs
-            if completed // n > len(curriculum_logs):
-                env.common_step_counter += 1
-                curriculum_logs.append({key: value for key, value in extras["log"].items()
-                                        if key.startswith("Curriculum/")})
 
-            count = min(len(ids), size - started)
-            if count:
-                slots[ids[:count]] = torch.arange(started, started + count, device=self.device)
-                action = self.sample(obs[:count])
-                sample_groups[1].append(copy(self.alg.transition))
-                env.start_attempts(ids[:count], action)
-                started += count
-            if count < len(ids) and completed < size:
-                waiting.append(ids[count:])
-
-        # MJWarp 始终整批积分。恢复收尾期间空闲世界已经抽好的初态，下一轮沿用同一观测。
-        if waiting:
-            idle = torch.cat(waiting)
-            env.sim.reset(idle)
-            restore_start(env, idle, env.hammer.candidate_id[idle])
-            env.sim.forward()
+        caller = torch.cuda.current_stream(self.device)
+        offset = 0
+        for group in self.groups:
+            env = group.unwrapped
+            end = offset + env.num_envs
+            env._stream.wait_stream(caller)
+            with torch.cuda.stream(env._stream):
+                self._collect(env, actions[offset:end], offset, post_reset, rewards, metrics,
+                              placements, curriculum_logs, sample_groups)
+            caller.wait_stream(env._stream)
+            offset = end
 
         hits = metrics["hit_count"]
         rates = {"lift_success": metrics["lift_success"], "valid_strike": metrics["valid_strike"],
@@ -136,7 +151,9 @@ class _TrainingVecEnv(RslRlVecEnvWrapper):
             iteration_metrics[f"{prefix}/mean_force"] = mean_strike_force(
                 {name: metrics[name][selected] for name in force_fields})
             iteration_metrics[f"Curriculum/scene_sgs/source_type_{source_type}_probability"] = (
-                env.hammer.sampling_weights[source_types == source_type].sum())
+                sum(group.num_envs * group.unwrapped.hammer.sampling_weights[
+                    group.unwrapped.hammer.bank["source_type"] == source_type].sum()
+                    for group in self.groups) / n)
 
         ready = []
         done = torch.ones(n, dtype=torch.long, device=self.device)
@@ -158,7 +175,58 @@ class _TrainingVecEnv(RslRlVecEnvWrapper):
             log["Episode_Termination/attempt_complete"] = n
             log["Train/total_reward"] = rewards[rows].mean()
             ready.append((transition, (post_reset[rows], rewards[rows], done, {"log": log})))
-        return ready[0], ready[1] if len(ready) == 2 else None
+        self.alg.transition, result = ready[0]
+        self.second_batch = ready[1] if len(ready) == 2 else None
+        return result
+
+    def _collect(self, env, actions, offset, post_reset, rewards, metrics,
+                 placements, curriculum_logs, sample_groups):
+        n = env.num_envs
+        size = ROLLOUT_STEPS * n
+        worlds = env._all_envs
+        slots = worlds + offset
+        source_types = env.hammer.bank["source_type"]
+        logged = 0
+        waiting = []
+        env.start_attempts(worlds, actions)
+        started, completed = n, 0
+        while completed < size:
+            ids, reward, scores = env.advance()
+            rows = slots[ids]
+            rewards[rows] = reward
+            placements[rows] = source_types[env.hammer.scene_id[ids]]
+            for name, value in scores.items():
+                metrics[name][rows] = value
+            completed += len(ids)
+            obs, extras = env.reset(env_ids=ids)
+            obs = TensorDict(obs, batch_size=[n])[ids]
+            post_reset[rows] = obs
+            if completed // n > logged:
+                env.common_step_counter += 1
+                log = curriculum_logs[logged]
+                for key, value in extras["log"].items():
+                    if key.startswith("Curriculum/"):
+                        log[key] = log.get(key, 0) + value * n / self.num_envs
+                logged += 1
+
+            count = min(len(ids), size - started)
+            if count:
+                # 第二批仍按全局型号顺序连续排布，局部按重新派发的先后排布。
+                first = self.num_envs + offset + started - n
+                slots[ids[:count]] = torch.arange(first, first + count, device=self.device)
+                action = self.sample(obs[:count])
+                sample_groups[1].append(copy(self.alg.transition))
+                env.start_attempts(ids[:count], action)
+                started += count
+            if count < len(ids) and completed < size:
+                waiting.append(ids[count:])
+
+        # MJWarp 始终整批积分。恢复收尾期间空闲世界已经抽好的初态，下一轮沿用同一观测。
+        if waiting:
+            idle = torch.cat(waiting)
+            env.sim.reset(idle)
+            restore_start(env, idle, env.hammer.candidate_id[idle])
+            env.sim.forward()
 
 
 def _enable_best_checkpoint(runner, run_dir, *, recipe_changed=False):
@@ -196,6 +264,7 @@ def _enable_best_checkpoint(runner, run_dir, *, recipe_changed=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_gripper_argument(parser)
     parser.add_argument("--data-file", default="weight/hammer_rl/reset_bank_ab_256.npz")
     parser.add_argument("--split", choices=("train", "all"), default="train")
     parser.add_argument("--reward-recipe", type=Path, help="离线 RewardRecipe JSON；省略时沿用原奖励")
@@ -223,7 +292,8 @@ def main():
             config["seed"] = args.seed
         args.hammer_head_extra_mass = config["hammer_head_extra_mass"]
         if args.reset_scene_sgs:
-            # 显式重置课程时采用本次缓存路径。
+            # 显式重置课程时采用本次夹爪和缓存路径。
+            config["gripper"] = args.gripper
             config["scene_sgs"] = SGS_PARAMS.copy()
             config["data_file"] = str(Path(args.data_file).resolve())
         args.data_file = config["data_file"]
@@ -231,7 +301,7 @@ def main():
     else:
         stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S")
         run_dir = args.log_dir or Path("weight/hammer_rl/runs") / stamp
-        config = dict(data_file=str(Path(args.data_file).resolve()), split=args.split,
+        config = dict(data_file=str(Path(args.data_file).resolve()), split=args.split, gripper=args.gripper,
             hammer_head_extra_mass=args.hammer_head_extra_mass,
             seed=args.seed, scene_sgs=SGS_PARAMS.copy(), rl=asdict(ppo_cfg()))
     if args.reward_recipe is not None and (not args.resume or args.reward_recipe_override):
@@ -245,10 +315,7 @@ def main():
     config["rl"]["num_steps_per_env"] = ROLLOUT_STEPS
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "run_config.json").write_text(json.dumps(config, indent=2))
-    env_cfg = make_env_cfg(args.hammer_head_extra_mass, data_file=args.data_file,
-        num_envs=args.num_envs, split=config["split"], seed=args.seed, reward_recipe=args.reward_recipe)
-    env_cfg.curriculum["scene_sgs"].params = config["scene_sgs"]
-    env = _TrainingVecEnv(HammerTrainingEnv(env_cfg, device=args.device))
+    env = _TrainingVecEnv(_training_groups(args, config))
     train_cfg = config["rl"]
     train_cfg["check_for_nan"] = False
     try:
@@ -257,8 +324,8 @@ def main():
             infos = runner.load(str(args.resume), map_location=args.device)
             runner.current_learning_iteration += 1
             if not args.reset_scene_sgs:
-                term = env.unwrapped.curriculum_manager.get_term_cfg("scene_sgs").func
-                term.load_state_dict(infos["scene_sgs"])
+                for model_id, term in env.curricula.items():
+                    term.load_state_dict(infos["scene_sgs"][model_id])
             # wrapper 构造时已经 reset，恢复状态后重新采样初始回合。
             env.reset()
         elif args.init_from:

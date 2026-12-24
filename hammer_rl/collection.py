@@ -10,6 +10,14 @@ import warp as wp
 from mjlab.envs import ManagerBasedRlEnv
 
 
+def hammer_groups(model_ids, num_envs):
+    """按型号返回原批次行号及分配的并行世界数，余数按 ID 递增分配。"""
+    models = np.unique(model_ids).tolist()
+    count, extra = divmod(num_envs, len(models))
+    for index, model_id in enumerate(models):
+        yield model_id, np.flatnonzero(model_ids == model_id).tolist(), count + (index < extra)
+
+
 def candidate_batches(env, pairs, episodes):
     """逐批绑定指定的场景和候选，末批循环补齐。"""
     for first in range(0, episodes, env.num_envs):

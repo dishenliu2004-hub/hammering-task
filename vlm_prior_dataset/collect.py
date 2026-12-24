@@ -3,9 +3,12 @@
 import argparse
 from pathlib import Path
 
+from generation.grippers import add_gripper_argument
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_gripper_argument(parser)
     parser.add_argument("--data-file", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--split", choices=("train", "eval", "all"), default="all")

@@ -24,6 +24,7 @@ from mjlab.envs import ManagerBasedRlEnv
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from generation.grippers import add_gripper_argument
 from generation.grasp_hammer import generate_grasps
 from generation.hammer_generate import load_random_scene
 from hammer_rl.env_cfg import make_env_cfg
@@ -39,6 +40,8 @@ from visualization.swing_trajectory import SwingTrajectory
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_gripper_argument(parser)
+    parser.add_argument("--hammer-model-id", type=int, default=1)
     parser.add_argument("--pointcloud", choices=("camera", "full"), default="camera",
                         help="AnyGrasp 点云来源：camera 相机视角，full 完整场景（默认 camera）")
     parser.add_argument("--noise", action="store_true", help="为所选点云来源加噪（默认关闭）")
@@ -49,7 +52,8 @@ def main():
     log_config = mujoco.MjLogConfig.get()
     log_config.logto_file = False
     log_config.set()
-    model, data, simulation = load_random_scene(args.hammer_head_extra_mass)
+    model, data, simulation = load_random_scene(args.hammer_head_extra_mass, gripper=args.gripper,
+                                                hammer_model_id=args.hammer_model_id)
     if not full_scene:
         camera = CameraRGBPointCloud(model, noise=args.noise)
     grasp_figure = None
@@ -62,14 +66,14 @@ def main():
             captured, frame = capture_observation(data, camera, close_camera=False)
             camera.update(frame)
         sample = capture_scene_state(model, data)
-        sample.update(captured)
-        grasps, _ = generate_grasps(model, data, frame, full_scene=full_scene,
+        sample.update(captured, hammer_model_id=np.int64(args.hammer_model_id))
+        grasps, _ = generate_grasps(model, data, frame, full_scene=full_scene, gripper=args.gripper,
                                    convert_first=False)
         grasp_figure = show_grasps(frame, grasps)
         # 窗口保留抓取前的数据，运动期间仅处理鼠标和窗口事件。
         process_events = grasp_figure.canvas.flush_events
 
-        candidates = prepare_candidates(grasps, sample, 1)
+        candidates = prepare_candidates(grasps, sample, 1, gripper=args.gripper)
         arrays = bank_arrays([sample], candidates, [0, 1])
         arrays.update(split=np.zeros(1, dtype=np.int64),
                       hammer_head_extra_mass=np.asarray(args.hammer_head_extra_mass))
@@ -78,8 +82,8 @@ def main():
         with TemporaryDirectory(prefix="hammer_live_") as directory:
             bank = Path(directory) / "scene.npz"
             np.savez(bank, **arrays)
-            cfg = make_env_cfg(args.hammer_head_extra_mass, data_file=bank,
-                               num_envs=1, seed=None, training=False)
+            cfg = make_env_cfg(args.hammer_head_extra_mass, data_file=bank, gripper=args.gripper,
+                               hammer_model_id=args.hammer_model_id, num_envs=1, seed=None, training=False)
             cfg.randomize_physics = False
             cfg.events.pop("physics")
             cfg.auto_reset = False

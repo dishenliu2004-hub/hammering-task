@@ -1,7 +1,7 @@
 """从每个场景的 AnyGrasp 或知识库引导抓姿评估并回放锤击。"""
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 import json
 from pathlib import Path
@@ -17,9 +17,10 @@ from mjlab.managers.recorder_manager import RecorderTerm, RecorderTermCfg
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.utils.lab_api.math import quat_apply
 
-from .collection import HammerCollectionEnv, candidate_batches
+from .collection import HammerCollectionEnv, candidate_batches, hammer_groups
 from .env_cfg import make_env_cfg
 from generation.actions import local_residual
+from generation.grippers import add_gripper_argument
 from generation.measurements import evaluation_summary, mean_strike_force, write_evaluation_csv
 from generation.observations import sync_data
 from .inference import load_models
@@ -35,14 +36,53 @@ class _TerminalMetrics(RecorderTerm):
             self.values[f"strike_impulse_{index + 1}"] = grasp.strike_impulse[:, index].clone()
 
 
+@contextmanager
+def evaluation_groups(args, model_ids, extra_mass, reward_recipe, *, viewer=False, record_shaping_scores=False):
+    """同一型号共用一个模型，indices 始终指向截取并分组之前的请求顺序。"""
+    groups = {}
+    try:
+        for h, indices, count in hammer_groups(model_ids, args.num_envs):
+            # 逐组执行，单世界回放也能遍历全部型号。
+            n = 1 if viewer else min(len(indices), max(1, count))
+            cfg = make_env_cfg(extra_mass, data_file=args.data_file, gripper=args.gripper,
+                hammer_model_id=h, num_envs=n, split=args.split, seed=args.seed,
+                training=False, reward_recipe=reward_recipe, record_shaping_scores=record_shaping_scores)
+            cfg.randomize_physics = False
+            cfg.events.pop("physics")
+            cfg.recorders["terminal"] = RecorderTermCfg(func=_TerminalMetrics)
+            env_type = ManagerBasedRlEnv if viewer else HammerCollectionEnv
+            env = env_type(cfg, device=args.device)
+            groups[h] = (RslRlVecEnvWrapper(env), indices)
+            env.seed(args.seed)
+        yield groups
+    finally:
+        for wrapper, _ in groups.values():
+            wrapper.close()
+
+
 @torch.no_grad()
-def save_feedback(env, wrapper, data, rows, actions, directory):
-    """从本次评价选取阶段进展最低和最高的尝试，按原场景、候选和动作回放。"""
-    term = env.action_manager.get_term("grasp")
+def save_feedback(groups, model_ids, rows, actions, directory):
+    """先按全量表现选取代表尝试，再用各自的锤子模型回放。"""
+    wrapper, _ = next(iter(groups.values()))
+    term = wrapper.unwrapped.action_manager.get_term("grasp")
     progress = (("task_success", "hit_count", "lift_height") if term.vlm_signals is not None else
                 ("task_success", "hit_progress", "grasp_before_swing", "lift_success", "hold_fraction", "capture"))
     ranked = sorted(range(len(rows)), key=lambda i: tuple(rows[i][name] for name in progress))
     indices = [ranked[0], ranked[-1]] if len(ranked) > 1 else ranked
+    directory.mkdir(parents=True, exist_ok=True)
+    selected = {}
+    for i in indices:
+        selected.setdefault(model_ids[rows[i]["scene_id"]], []).append(i)
+    index = []
+    for h, batch in selected.items():
+        index.extend(_replay_feedback(groups[h][0], rows, actions, directory, batch))
+    (directory / "index.json").write_text(json.dumps(index, indent=2))
+
+
+def _replay_feedback(wrapper, rows, actions, directory, indices):
+    env = wrapper.unwrapped
+    data = mujoco.MjData(env.sim.mj_model)
+    term = env.action_manager.get_term("grasp")
     pairs = [(rows[i]["scene_id"], rows[i]["candidate_id"]) for i in indices]
     stages = {getattr(term, stage): stage for stage in ("closure_end", "lift_end", "swing_start", "swing_end")}
     outcome_names = (
@@ -51,7 +91,6 @@ def save_feedback(env, wrapper, data, rows, actions, directory):
         "strike_force_2", "strike_force_3", "task_success", "hit_progress", "hold_fraction",
     )
     outcome_names = tuple(name for name in outcome_names if name in term.values)
-    directory.mkdir(parents=True, exist_ok=True)
     index = []
     with mujoco.Renderer(env.sim.mj_model, height=240, width=320) as renderer:
         for first, _ in candidate_batches(env, pairs, len(indices)):
@@ -78,7 +117,7 @@ def save_feedback(env, wrapper, data, rows, actions, directory):
             replay = [indices[i % len(indices)] for i in range(first, first + env.num_envs)]
             wrapper.step(actions[replay])
     term.on_physics_step = None
-    (directory / "index.json").write_text(json.dumps(index, indent=2))
+    return index
 
 
 def _write_grasps(path, args, decisions):
@@ -95,6 +134,7 @@ def _write_grasps(path, args, decisions):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_gripper_argument(parser)
     parser.add_argument("--data-file", default="weight/hammer_rl/reset_bank_ab_256.npz")
     parser.add_argument("--split", choices=("train", "eval"), default="eval")
     parser.add_argument("--policy", choices=("zero", "trained"), default="zero")
@@ -133,12 +173,13 @@ def main():
         parser.error("episodes 必须非负，num-envs 必须为正")
     if trained_policy and args.checkpoint is None:
         parser.error("trained 策略需要 --checkpoint")
-    if replay is None:
-        with np.load(args.data_file) as source:
+    with np.load(args.data_file) as source:
+        model_ids = source["hammer_model_id"]
+        if replay is None:
             scenes = np.flatnonzero(source["split"] == (args.split == "eval"))[:limit].tolist()
-    else:
-        decisions = replay["grasps"][:limit]
-        scenes = [item["scene_id"] for item in decisions]
+        else:
+            decisions = replay["grasps"][:limit]
+            scenes = [item["scene_id"] for item in decisions]
     if not scenes:
         parser.error("指定划分下没有抓取候选")
     reward_recipe = None
@@ -146,18 +187,9 @@ def main():
         saved = json.loads((args.checkpoint.parent / "run_config.json").read_text())
         args.hammer_head_extra_mass = saved["hammer_head_extra_mass"]
         reward_recipe = saved.get("reward_recipe")
-    count = 1 if args.viewer else min(args.num_envs, len(scenes))
-    cfg = make_env_cfg(args.hammer_head_extra_mass, data_file=args.data_file,
-        num_envs=count, split=args.split, seed=args.seed, training=False, reward_recipe=reward_recipe)
-    cfg.randomize_physics = False
-    cfg.events.pop("physics", None)
-    cfg.recorders["terminal"] = RecorderTermCfg(func=_TerminalMetrics)
-    env_type = ManagerBasedRlEnv if args.viewer else HammerCollectionEnv
-    env = env_type(cfg, device=args.device)
-    wrapper = RslRlVecEnvWrapper(env)
-    policy = None
-    try:
-        bank = env.hammer.bank
+    policy = load_models(args.checkpoint, args.device)[0] if trained_policy else None
+    with evaluation_groups(args, model_ids[scenes], args.hammer_head_extra_mass, reward_recipe,
+                           viewer=bool(args.viewer)) as groups:
         if args.selection == "vlm_prior":
             from .vlm_grasp_selection import generate_grasps, update_candidates
 
@@ -165,67 +197,72 @@ def main():
                 previous = (json.loads(replay_file.read_text())["grasps"]
                             if args.resume and replay_file is not None and replay_file.exists() else ())
                 decisions = generate_grasps(
-                    args.data_file, scenes, env.sim.mj_model, args.knowledge, args.vlm_config,
-                    concurrency=args.vlm_concurrency,
+                    args.data_file, scenes, {h: w.unwrapped.sim.mj_model for h, (w, _) in groups.items()},
+                    args.knowledge, args.vlm_config, gripper_name=args.gripper, concurrency=args.vlm_concurrency,
                     extra_depth=0.03 + args.grasp_depth_offset,
                     previous=previous,
                     save=partial(_write_grasps, replay_file, args) if replay_file is not None else None)
-            pairs = update_candidates(bank, decisions)
-        else:
-            pairs = list(zip(scenes, env.hammer.best_candidate.cpu().numpy()[scenes].tolist()))
-            depth_offset = torch.zeros_like(bank["local_pos"])
-            depth_offset[:, 2] = args.grasp_depth_offset
-            bank["local_pos"] += quat_apply(bank["local_quat"], depth_offset)
-            if trained_policy:
-                policy, _ = load_models(args.checkpoint, args.device)
-        env.seed(args.seed)
         print(f"Evaluation: policy={'trained' if trained_policy else 'zero'}, selection={args.selection}, "
               f"scenes={len(scenes)}", flush=True)
-        rows = []
-        actions = []
-        residuals = []
-        model, data = env.sim.mj_model, mujoco.MjData(env.sim.mj_model)
-        if args.viewer:
-            from mujoco import viewer as mj_viewer
-            sync_data(env, data)
-            context = mj_viewer.launch_passive(model, data)
-        else:
-            context = nullcontext(None)
-        with context as viewer:
-            if viewer is not None:
-                def display(term):
-                    if term._substep % term.substeps == 0:
-                        start = time.monotonic()
-                        sync_data(env, data)
-                        viewer.sync()
-                        time.sleep(max(0.0, 0.02 - (time.monotonic() - start)))
-                env.action_manager.get_term("grasp").on_physics_step = display
-            for first, selected_tensor in candidate_batches(env, pairs, len(scenes)):
-                selected = selected_tensor.tolist()
-                # 环境会保留本批生成的状态张量，供下一批在上下文外 reset。
-                with torch.no_grad():
-                    action = (policy(wrapper.get_observations()) if policy is not None else
-                              torch.zeros((count, env.action_manager.total_action_dim), device=env.device))
-                    if args.output and not output_csv:
-                        residual = local_residual(action, cfg.actions["grasp"])
-                        if args.selection == "sdk":
-                            residual[:, 2] += args.grasp_depth_offset
-                        residuals.append(residual[:len(scenes) - first])
-                    if viewer is not None:
-                        sync_data(env, data)
-                    if args.feedback_dir:
-                        actions.append(action.clone())
-                    _, reward, _, _ = wrapper.step(action)
-                    captured = env.recorder_manager.get_term("terminal").values
-                for i in range(min(count, len(scenes) - first)):
-                    rows.append(dict(scene_id=selected[i][0], candidate_id=selected[i][1],
-                        reward=float(reward[i]), **{key: float(value[i]) for key, value in captured.items()}))
-                print(f"Evaluated {len(rows)}/{len(scenes)} episodes", flush=True)
-            if replay is not None and viewer is not None:
-                while viewer.is_running():
-                    time.sleep(0.02)
+        rows = [None] * len(scenes)
+        actions = torch.empty((len(scenes), 6), device=args.device)
+        residuals = torch.empty_like(actions)
+        completed = 0
+        for wrapper, indices in groups.values():
+            env, count = wrapper.unwrapped, wrapper.num_envs
+            bank = env.hammer.bank
+            if args.selection == "vlm_prior":
+                pairs = update_candidates(bank, [decisions[i] for i in indices])
+            else:
+                best = env.hammer.best_candidate.cpu().tolist()
+                pairs = [(scenes[i], best[scenes[i]]) for i in indices]
+                depth_offset = torch.zeros_like(bank["local_pos"])
+                depth_offset[:, 2] = args.grasp_depth_offset
+                bank["local_pos"] += quat_apply(bank["local_quat"], depth_offset)
+            if args.viewer:
+                model, data = env.sim.mj_model, mujoco.MjData(env.sim.mj_model)
+                from mujoco import viewer as mj_viewer
+                sync_data(env, data)
+                context = mj_viewer.launch_passive(model, data)
+            else:
+                context = nullcontext(None)
+            with context as viewer:
+                if viewer is not None:
+                    def display(term):
+                        if term._substep % term.substeps == 0:
+                            start = time.monotonic()
+                            sync_data(env, data)
+                            viewer.sync()
+                            time.sleep(max(0.0, 0.02 - (time.monotonic() - start)))
+                    env.action_manager.get_term("grasp").on_physics_step = display
+                for first, selected_tensor in candidate_batches(env, pairs, len(indices)):
+                    batch = indices[first:first + count]
+                    selected = selected_tensor.tolist()
+                    # 环境会保留本批生成的状态张量，供下一批在上下文外 reset。
+                    with torch.no_grad():
+                        action = (policy(wrapper.get_observations()) if policy is not None else
+                                  torch.zeros((count, env.action_manager.total_action_dim), device=env.device))
+                        if args.output and not output_csv:
+                            residual = local_residual(action, env.cfg.actions["grasp"])
+                            if args.selection == "sdk":
+                                residual[:, 2] += args.grasp_depth_offset
+                            residuals[batch] = residual[:len(batch)]
+                        if viewer is not None:
+                            sync_data(env, data)
+                        if args.feedback_dir:
+                            actions[batch] = action[:len(batch)]
+                        _, reward, _, _ = wrapper.step(action)
+                        captured = env.recorder_manager.get_term("terminal").values
+                    for i, row in enumerate(batch):
+                        rows[row] = dict(scene_id=selected[i][0], candidate_id=selected[i][1],
+                            reward=float(reward[i]), **{key: float(value[i]) for key, value in captured.items()})
+                    completed += len(batch)
+                    print(f"Evaluated {completed}/{len(scenes)} episodes", flush=True)
+                if replay is not None and viewer is not None and completed == len(scenes):
+                    while viewer.is_running():
+                        time.sleep(0.02)
         if args.feedback_dir:
-            save_feedback(env, wrapper, data, rows, torch.cat(actions), args.feedback_dir)
+            save_feedback(groups, model_ids, rows, actions, args.feedback_dir)
         metrics = {name: np.array([row[name] for row in rows]) for name in rows[0]}
         for name in rows[0]:
             if name in ("scene_id", "candidate_id"):
@@ -244,13 +281,11 @@ def main():
                 write_evaluation_csv(args.output, [evaluation_summary(mode, metrics)])
                 print(args.output)
             else:
-                np.savez(args.output, residual=torch.cat(residuals).cpu().numpy(), **metrics)
+                np.savez(args.output, residual=residuals.cpu().numpy(), **metrics)
             if replay_file is not None:
                 if replay is not None:
                     _write_grasps(replay_file, args, decisions)
                 print(replay_file)
-    finally:
-        env.close()
 
 
 if __name__ == "__main__":

@@ -17,18 +17,10 @@ ENCLOSURE_SHAPE_EXPONENT = 0.70
 ENCLOSURE_EPSILON = 1e-8
 
 
-def build_enclosure_geometry(model, device):
-    """缓存关节/site 索引、外切线局部方向及膨胀 1 mm 的目标碰撞凸包。"""
+def build_seating_geometry(model):
+    """两种夹爪共用的基座前端接触参考。"""
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
-    hammer = model.body("hammer_Object").id
-    parts = []
-    for name in (HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY):
-        for geom_id in geom_ids(model, name):
-            equations = ConvexHull(mesh_vertices(model, geom_id)).equations
-            equations[:, 3] -= 0.001 * np.linalg.norm(equations[:, :3], axis=1)
-            parts.append(torch.tensor(equations, dtype=torch.float32, device=device))
-
     base = model.body("gripper_base_link").id
     palm = model.geom("gripper_base_collision_part1").id
     mesh = model.geom_dataid[palm]
@@ -36,6 +28,24 @@ def build_enclosure_geometry(model, device):
     vertices = model.mesh_vert[start:start + model.mesh_vertnum[mesh]]
     palm_local = ((vertices @ data.geom_xmat[palm].reshape(3, 3).T + data.geom_xpos[palm])
                   - data.xpos[base]) @ data.xmat[base].reshape(3, 3)
+    return SimpleNamespace(base=base, support_height=float(palm_local[:, 2].max()))
+
+
+def op3_pad_grip(valid):
+    """每侧 proximal、distal、tip 各两槽。两侧主夹持面均有正压接触。"""
+    return valid[:, 2:6].any(-1) & valid[:, 8:12].any(-1)
+
+
+def build_enclosure_geometry(model, device):
+    """缓存关节/site 索引、外切线局部方向及膨胀 1 mm 的目标碰撞凸包。"""
+    seating = build_seating_geometry(model)
+    hammer = model.body("hammer_Object").id
+    parts = []
+    for name in (HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY):
+        for geom_id in geom_ids(model, name):
+            equations = ConvexHull(mesh_vertices(model, geom_id)).equations
+            equations[:, 3] -= 0.001 * np.linalg.norm(equations[:, :3], axis=1)
+            parts.append(torch.tensor(equations, dtype=torch.float32, device=device))
 
     sides = ("narrow", "wide")
     origins = np.array([model.site(f"gripper_hand_{side}_outer_tip").pos for side in sides])
@@ -45,7 +55,7 @@ def build_enclosure_geometry(model, device):
     directions = points - origins
     directions /= np.linalg.norm(directions, axis=1, keepdims=True)
     return SimpleNamespace(
-        hammer=hammer, base=base, convex_parts=tuple(parts), support_height=float(palm_local[:, 2].max()),
+        hammer=hammer, convex_parts=tuple(parts), **vars(seating),
         second_joints=torch.tensor([model.joint(f"gripper_hand_{side}2_joint").id for side in sides], device=device),
         distal_joints=torch.tensor([model.joint(f"gripper_hand_{side}3_joint").id for side in sides], device=device),
         distal_bodies=torch.tensor([model.body(f"gripper_hand_{side}3_Link").id for side in sides], device=device),

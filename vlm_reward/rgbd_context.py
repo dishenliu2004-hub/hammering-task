@@ -26,11 +26,11 @@ def hand_image_inputs(path):
     return images
 
 
-def reward_reference_inputs(hand_image, contactpose=()):
+def reward_reference_inputs(hand_image, contactpose=(), gripper_image="gripper_picture/omnipicker3.png"):
     data = Path(__file__).resolve().parents[1] / "data"
     hand = hand_image_inputs(hand_image)
     contactpose = list(contactpose)
-    gripper = hand_image_inputs(data / "gripper_picture")
+    gripper = hand_image_inputs(data / gripper_image)
     hit_process = hand_image_inputs(data / "hit_process")
     counts = dict(hand=len(hand), contactpose=len(contactpose),
                   gripper=len(gripper), hit_process=len(hit_process))

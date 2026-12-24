@@ -13,7 +13,7 @@
 随请求输入的参考图像按 `reference_image_counts` 的顺序排列：
 1. `hand`：人手抓持锤子的照片；
 2. `contactpose`：人手抓持工具的三视角接触热力图（依次为斜视、俯视、对侧视图，热力值表示相对接触强度）；
-3. `gripper`：OmniPicker 夹爪连杆与关节结构图；
+3. `gripper`：OmniPicker-3 夹爪连杆、关节与弹簧配置说明图（`data/gripper_picture/omnipicker3.png`）；
 4. `hit_process`：锤击动态执行过程图。
 
 ## 仿生抓取引导（平级参考，不做关节映射）

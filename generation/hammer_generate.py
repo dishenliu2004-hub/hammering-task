@@ -13,12 +13,13 @@ from scipy.optimize import brentq
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from generation.grippers import GRIPPERS, OMNIPICKER, OP3, add_gripper_argument
 from generation.hammer_geometry import HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY, hammer_vertices
 from generation.hammer_inertia import add_head_mass
 
 
-# 从当前文件定位项目根目录，使场景路径不依赖终端的工作目录。
-SCENE = Path(__file__).resolve().parents[1] / "assets" / "scenes" / "scene.xml"
+# 保留原场景常量供旧版脚本引用。
+SCENE = GRIPPERS[OMNIPICKER].scene
 STABILITY_DURATION = 30.0
 STABILITY_INTERVAL = 0.02
 STABILITY_POSITION = 0.003
@@ -209,11 +210,11 @@ def settle_placement(model, data, rng, placement, hammer_model_id=1):
     return simulation
 
 
-def load_random_scene(hammer_head_extra_mass=0.0):
-    model = hammer_scene_spec(SCENE, hammer_head_extra_mass).compile()
+def load_random_scene(hammer_head_extra_mass=0.0, *, gripper=OP3, hammer_model_id=1):
+    model = hammer_scene_spec(GRIPPERS[gripper].scene, hammer_head_extra_mass, hammer_model_id).compile()
     data = mujoco.MjData(model)
     rng = np.random.default_rng()
-    simulation = settle_placement(model, data, rng, rng.integers(4))
+    simulation = settle_placement(model, data, rng, rng.integers(4), hammer_model_id)
     return model, data, simulation
 
 
@@ -223,5 +224,10 @@ if __name__ == "__main__":
     log_config = mujoco.MjLogConfig.get()
     log_config.logto_file = False
     log_config.set()
-    model, data, simulation = load_random_scene()
+    import argparse
+    parser = argparse.ArgumentParser()
+    add_gripper_argument(parser)
+    parser.add_argument("--hammer-model-id", type=int, default=1)
+    args = parser.parse_args()
+    model, data, simulation = load_random_scene(gripper=args.gripper, hammer_model_id=args.hammer_model_id)
     launch_viewer(model, data, simulation)

@@ -12,7 +12,7 @@ from .omnipicker_adapter import gripper_description
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def build_mapping_inputs(data_file, config=ROOT / "mapping/configs/mapping.yaml"):
+def build_mapping_inputs(data_file, config=ROOT / "mapping/configs/mapping.yaml", gripper_xml=None):
     config = yaml.safe_load(Path(config).read_text())
     source = config["contactpose"]
     frames = yaml.safe_load((ROOT / config["tool_frames"]).read_text())
@@ -21,5 +21,6 @@ def build_mapping_inputs(data_file, config=ROOT / "mapping/configs/mapping.yaml"
     hand_index = record["hand_sides"].index(source["hand_side"])
     with np.load(data_file) as bank:
         handle_size = bank["handle_size"].mean(axis=0).tolist()
-    return prepare_evidence(record, hand_index, gripper_description(ROOT / config["gripper_xml"]),
+    xml = ROOT / config["gripper_xml"] if gripper_xml is None else Path(gripper_xml)
+    return prepare_evidence(record, hand_index, gripper_description(xml),
                             handle_size, frames["contactpose"][source["object_name"]])

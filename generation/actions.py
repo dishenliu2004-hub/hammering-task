@@ -11,14 +11,16 @@ from mjlab.managers.manager_base import ManagerTermBase
 from mjlab.utils.lab_api.math import (axis_angle_from_quat, quat_apply, quat_apply_inverse,
     quat_box_plus, quat_conjugate, quat_error_magnitude, quat_mul)
 
-from generation.enclosure import build_enclosure_geometry, compute_enclosure_score, compute_handle_seating
+from .enclosure import (build_enclosure_geometry, build_seating_geometry, compute_enclosure_score,
+                        compute_handle_seating, op3_pad_grip)
+from .grippers import OP3, PREGRASP_DURATIONS
 from .resets import initialize_task, pregrasp_position
 from .rewards import force_mean_min
 
 DT = 0.02
 NUM_STRIKES = 3
 SHAPING_SCORES = ("lift_progress", "wrap", "orientation", "distance", "stability", "force")
-PRE_SWING_MOVE_DURATIONS = (0.1, 0.1, 0.5, 0.4, 3.0)
+PRE_SWING_MOVE_DURATIONS = (*PREGRASP_DURATIONS, 0.5, 0.4, 3.0)
 PRE_SWING_HOLD_DURATION = 0.5
 
 
@@ -123,7 +125,9 @@ class GraspResidualAction(ActionTerm):
         self.mocap = self.task.mocap_id
         self.base = model.body("gripper_base_link").id
         self.hammer = self.task.hammer_id
-        self.enclosure_geometry = build_enclosure_geometry(model, self.device)
+        self.op3 = env.cfg.gripper == OP3
+        self.enclosure_geometry = (build_seating_geometry(model) if self.op3
+                                   else build_enclosure_geometry(model, self.device))
         self.narrow = model.site("gripper_hand_narrow_contact_tip").id
         self.wide = model.site("gripper_hand_wide_contact_tip").id
         self.target = model.site("cylinder_endface_force_frame").id
@@ -342,8 +346,9 @@ class GraspResidualAction(ActionTerm):
         spacing = self.enclosure_sample_steps
         snapshots = (self.closure_end, self.lift_end, self.swing_start)
         samples.append((np.isin(k, snapshots), self._refresh))
-        samples.append(((self.closure_start <= k) & (k <= self.closure_end)
-                        & ((k - self.closure_start) % spacing == 0), self._palm_contact))
+        if not self.op3:
+            samples.append(((self.closure_start <= k) & (k <= self.closure_end)
+                            & ((k - self.closure_start) % spacing == 0), self._palm_contact))
         starts = np.array(snapshots) - 4 * spacing
         samples.append((np.isin(k, starts), lambda k: self._store(self.seat_frames, 0)))
         seat_ticks = starts[:, None] + spacing * np.arange(5)
@@ -442,13 +447,15 @@ class GraspResidualAction(ActionTerm):
         # 12 个槽中前 6 个属于 narrow 侧，后 6 个属于 wide 侧；槽内有接触且法向力 > 0
         # 才算有效。双侧各至少一个有效接触，才能通过 bilateral 判据。
         valid = (contact.found > 0) & (contact.force[:, :, 0] > 0)
+        self.valid_contacts = valid
         self.left, self.right = valid[:, :6].any(-1), valid[:, 6:].any(-1)
         self.bilateral = self.left & self.right
 
     def _closure_snapshot(self, k):
         if self._env.cfg.record_shaping_scores:
-            self._store(self.closure_enclosure, compute_enclosure_score(self._env.sim.data, self.enclosure_geometry,
-                self.palm_frames >= 5))
+            score = (op3_pad_grip(self.valid_contacts) if self.op3 else
+                     compute_enclosure_score(self._env.sim.data, self.enclosure_geometry, self.palm_frames >= 5))
+            self._store(self.closure_enclosure, score)
         self._store(self.values["capture"], (self.left.float() + self.right.float()) / 2)
         p, q = self._relative_pose()
         self._store(self.relative_closure_pos, p)
@@ -466,7 +473,7 @@ class GraspResidualAction(ActionTerm):
 
     def _lift_snapshot(self, k):
         data, values, bilateral = self._env.sim.data, self.values, self.bilateral
-        # 抬升结束时写入 A 快照的抬升和几何评分，wrap 在挥击前追加顶靠奖励。
+        # 抬升结束时写入抬升和几何评分。
         initial = self.task.bank["hammer_pos"][self.task.scene_id, 2]
         self._store(values["lift_height"], data.xpos[:, self.hammer, 2] - initial)
         # 有效抬升 lift：锤子相对本场景初态的真实高度增量 >= lift_threshold，且双侧接触。
@@ -482,9 +489,11 @@ class GraspResidualAction(ActionTerm):
         self._store(values["lift_progress"], (values["lift_height"] / self._env.cfg.lift_threshold).clamp(0, 1)
                                       * bilateral)
 
-        # 1. 包覆奖励：抬升成功后，真包络角度评分放大 2 倍，加闭合/抬升顶靠奖励。
-        self._store(values["wrap"], torch.where(lift, 2 * self.closure_enclosure
-                             + 0.10 * values["seat_closure"] + 0.15 * values["seat_lift"], 0) / 1.5)
+        if self.op3:
+            self._store(values["wrap"], self.closure_enclosure * lift)
+        else:
+            self._store(values["wrap"], torch.where(lift, 2 * self.closure_enclosure
+                                 + 0.10 * values["seat_closure"] + 0.15 * values["seat_lift"], 0) / 1.5)
 
         # 横向夹柄；按初态柄轴接近水平的程度，连续加权双向侧抓偏好。
         axis = torch.nn.functional.normalize(data.site_xpos[:, self.wide] - data.site_xpos[:, self.narrow], dim=-1)
@@ -516,7 +525,7 @@ class GraspResidualAction(ActionTerm):
         self._store(values["hold_fraction"], self.hold_fraction())
         self._store(self.grasp_valid, (values["lift_success"] > 0) & bilateral & ~self.dropped)
         self._store(values["grasp_before_swing"], self.grasp_valid)
-        if self._env.cfg.record_shaping_scores:
+        if not self.op3 and self._env.cfg.record_shaping_scores:
             self._store(values["wrap"], values["wrap"] + 0.25 * self.grasp_valid * values["seat_before_swing"] / 1.5)
         # 人工奖励使用初始抓取关系；配方模式沿用闭合结束的相对位姿。
         if self._env.cfg.reward_recipe is not None:

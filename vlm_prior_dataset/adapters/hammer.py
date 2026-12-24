@@ -4,18 +4,15 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 import torch
-from mjlab.managers.recorder_manager import RecorderTermCfg
-from mjlab.rl import RslRlVecEnvWrapper
 
 from generation.actions import refine_pose
 from generation.resets import pregrasp_position
-from hammer_rl.collection import HammerCollectionEnv, candidate_batches
-from hammer_rl.env_cfg import make_env_cfg
-from hammer_rl.evaluate import _TerminalMetrics, save_feedback
+from generation.grippers import GRIPPERS, OP3
+from hammer_rl.collection import candidate_batches
+from hammer_rl.evaluate import evaluation_groups, save_feedback
 from hammer_rl.inference import load_models
 from generation.prepare import export_scene_context
 from mapping.omnipicker_adapter import home_gripper_reference, load_gripper_home
@@ -158,15 +155,14 @@ def _episode(env, source, scene_id, candidate_id, index, action, refined, profil
     )
 
 
-def _visual_examples(env, wrapper, episodes, rows, actions, output, collection_id):
-    data = mujoco.MjData(env.sim.mj_model)
+def _visual_examples(groups, model_ids, episodes, rows, actions, output, collection_id):
     selected = {}
     for index, episode in enumerate(episodes):
         category = outcome_category(episode)
         selected.setdefault(category, []).append(index)
     for category, indices in selected.items():
         directory = output / "visual_examples" / "task_feedback" / category / collection_id
-        save_feedback(env, wrapper, data, [rows[index] for index in indices], actions[indices], directory)
+        save_feedback(groups, model_ids, [rows[index] for index in indices], actions[indices], directory)
         frames = json.loads((directory / "index.json").read_text())
         for local_index in sorted({frame["episode"] for frame in frames}):
             episode = episodes[indices[local_index]]
@@ -182,65 +178,70 @@ def collect(args):
     with np.load(args.data_file) as bank:
         scene_ids = (np.arange(len(bank["split"])) if args.split == "all" else
                      np.flatnonzero(bank["split"] == (args.split == "eval")))
-        splits = bank["split"].copy()
-    episodes_count = min(args.episodes or len(scene_ids), len(scene_ids))
-    cfg = make_env_cfg(saved["hammer_head_extra_mass"], data_file=str(args.data_file),
-                       num_envs=min(args.num_envs, episodes_count), split=args.split, seed=args.seed,
-                       training=False, reward_recipe=saved.get("reward_recipe"), record_shaping_scores=True)
-    cfg.randomize_physics = False
-    cfg.events.pop("physics", None)
-    cfg.recorders["terminal"] = RecorderTermCfg(func=_TerminalMetrics)
+        splits = bank["split"]
+        model_ids = bank["hammer_model_id"]
+    scene_ids = scene_ids[:args.episodes or None]
+    episodes_count = len(scene_ids)
+    profile["gripper_profile"].update(
+        id="omnipicker3_parallel_two_finger" if args.gripper == OP3 else "omnipicker_underactuated_two_finger",
+        model_xml=str(GRIPPERS[args.gripper].xml.relative_to(ROOT)),
+    )
     _, home = load_gripper_home(ROOT / profile["gripper_profile"]["model_xml"])
     reference, _ = home_gripper_reference(home)
     tips = np.array([home.site(name).xpos for name in profile["gripper_profile"]["contact_sites"]])
     gripper = dict(closing_axis=reference[:, 0], max_aperture_m=float(np.linalg.norm(tips[1] - tips[0])))
-    env = HammerCollectionEnv(cfg, device=args.device)
-    best_candidates = env.hammer.best_candidate.cpu().numpy()
-    pairs = [(int(scene), int(best_candidates[scene])) for scene in scene_ids]
-    wrapper = RslRlVecEnvWrapper(env)
     collection_id = f"{args.output_dir.name}_{uuid4().hex[:12]}"
     source = dict(collection_id=collection_id, run_id=args.output_dir.name,
                   checkpoint=str(args.checkpoint.resolve()), data_file=str(args.data_file.resolve()),
                   collection_split=args.split, reward_recipe=saved.get("reward_recipe"))
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
-    episodes, rows, actions = [], [], []
-    try:
-        actor, _ = load_models(args.checkpoint, args.device, with_critic=False)
-        env.seed(args.seed)
-        for first, selected in candidate_batches(env, pairs, episodes_count):
-            with torch.no_grad():
-                action = actor(wrapper.get_observations())
-                refined = refine_pose(env.hammer.seed_pos, env.hammer.seed_quat, action, cfg.actions["grasp"])
-                # wrapper.step 会自动 reset，因此在执行前快照场景、候选和规划位姿。
-                batch = [_episode(env, dict(source, episode_index=first + index,
-                                           split="eval" if splits[scene] else "train"), scene, candidate,
-                                  index, action[index], refined, profile, gripper)
-                         for index, (scene, candidate) in enumerate(selected.tolist()[:episodes_count - first])]
-                _, reward, _, _ = wrapper.step(action)
-                captured = env.recorder_manager.get_term("terminal").values
-                for index, episode in enumerate(batch):
-                    metrics = {key: float(value[index]) for key, value in captured.items()}
-                    outcome = dict(metrics)
-                    outcome["translation_drift_m"] = outcome.pop("translation_drift")
-                    outcome["rotation_drift_rad"] = outcome.pop("rotation_drift")
-                    outcome["strike_force_n"] = [metrics[f"strike_force_{strike}"] for strike in (1, 2, 3)]
-                    outcome = {key: outcome[key] for key in (*OUTCOME_FIELDS, "strike_force_n")}
-                    episode["outcome"] = outcome
-                    episode["episode_metrics"] = {
-                        key: value if np.isfinite(value) else None for key, value in metrics.items()}
-                    episode["features"] = extract_features(episode, profile)
-                    episode["grasp"].update({key: episode["features"][key] for key in (
-                        "grasp_region_s", "depth_adjustment_m", "depth_adjustment_normalized")})
-                    episodes.append(episode)
-                    rows.append(dict(scene_id=episode["scene"]["scene_id"],
-                                     candidate_id=episode["grasp"]["anygrasp"]["candidate_id"],
-                                     reward=float(reward[index]), **metrics))
-                actions.extend(action[:len(batch)].unbind())
-            print(f"Collected {len(episodes)}/{episodes_count} episodes", flush=True)
+    episodes, rows = [None] * episodes_count, [None] * episodes_count
+    actions = torch.empty((episodes_count, 6), device=args.device)
+    actor, _ = load_models(args.checkpoint, args.device, with_critic=False)
+    completed = 0
+    with evaluation_groups(args, model_ids[scene_ids], saved["hammer_head_extra_mass"],
+                           saved.get("reward_recipe"), record_shaping_scores=True) as groups:
+        for wrapper, indices in groups.values():
+            env = wrapper.unwrapped
+            best = env.hammer.best_candidate.cpu().tolist()
+            pairs = [(int(scene), best[scene]) for scene in scene_ids[indices]]
+            for first, selected in candidate_batches(env, pairs, len(pairs)):
+                positions = indices[first:first + env.num_envs]
+                with torch.no_grad():
+                    action = actor(wrapper.get_observations())
+                    refined = refine_pose(env.hammer.seed_pos, env.hammer.seed_quat, action, env.cfg.actions["grasp"])
+                    # wrapper.step 会自动 reset，因此在执行前快照场景、候选和规划位姿。
+                    batch = [_episode(env, dict(source, episode_index=positions[index],
+                                               split="eval" if splits[scene] else "train"), scene, candidate,
+                                      index, action[index], refined, profile, gripper)
+                             for index, (scene, candidate) in enumerate(selected.tolist()[:len(positions)])]
+                    _, reward, _, _ = wrapper.step(action)
+                    captured = env.recorder_manager.get_term("terminal").values
+                    for index, episode in enumerate(batch):
+                        metrics = {key: float(value[index]) for key, value in captured.items()}
+                        outcome = dict(metrics)
+                        outcome["translation_drift_m"] = outcome.pop("translation_drift")
+                        outcome["rotation_drift_rad"] = outcome.pop("rotation_drift")
+                        outcome["strike_force_n"] = [metrics[f"strike_force_{strike}"] for strike in (1, 2, 3)]
+                        outcome = {key: outcome[key] for key in (*OUTCOME_FIELDS, "strike_force_n")}
+                        episode["outcome"] = outcome
+                        episode["episode_metrics"] = {
+                            key: value if np.isfinite(value) else None for key, value in metrics.items()}
+                        episode["features"] = extract_features(episode, profile)
+                        episode["grasp"].update({key: episode["features"][key] for key in (
+                            "grasp_region_s", "depth_adjustment_m", "depth_adjustment_normalized")})
+                        row = positions[index]
+                        episodes[row] = episode
+                        rows[row] = dict(scene_id=episode["scene"]["scene_id"],
+                                         candidate_id=episode["grasp"]["anygrasp"]["candidate_id"],
+                                         reward=float(reward[index]), **metrics)
+                    actions[positions] = action[:len(batch)]
+                completed += len(batch)
+                print(f"Collected {completed}/{episodes_count} episodes", flush=True)
         for episode in episodes:
             context_path = output / "visual_examples" / "initial_scenes" / f"scene_{episode['scene']['scene_id']:04d}.json"
-            export_scene_context(args.data_file, episode["scene"]["scene_id"], context_path)
+            export_scene_context(args.data_file, episode["scene"]["scene_id"], context_path, gripper=args.gripper)
             context = json.loads(context_path.read_text())
             context.update({key: episode["scene"][key] for key in (
                 "tool_pose_in_support_frame", "support_geometry")})
@@ -250,9 +251,7 @@ def collect(args):
                 dict(kind="initial_depth", path=str((context_path.parent / context["depth"]).relative_to(output))),
                 dict(kind="scene_context", path=str(context_path.relative_to(output))),
             ]
-        _visual_examples(env, wrapper, episodes, rows, torch.stack(actions), output, collection_id)
-    finally:
-        env.close()
+        _visual_examples(groups, model_ids, episodes, rows, actions, output, collection_id)
     episode_file = output / "episodes.jsonl"
     with episode_file.open("w") as stream:
         for episode in episodes:

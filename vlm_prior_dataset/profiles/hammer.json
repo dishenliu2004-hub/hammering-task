@@ -45,8 +45,8 @@
     "normal_semantic": "horizontal_top_surface_reference_not_measured_contact_normal"
   },
   "gripper_profile": {
-    "id": "omnipicker_underactuated_two_finger",
-    "model_xml": "assets/grippers/omnipicker/ominipicker.xml",
+    "id": "omnipicker3_parallel_two_finger",
+    "model_xml": "assets/grippers/omnipicker-3/omnipicker-3.xml",
     "contact_sites": ["hand_narrow_contact_tip", "hand_wide_contact_tip"],
     "approach_axis_mount_local": [0, 0, 1],
     "closing_axis_mount_local": [0, 1, 0],

@@ -11,6 +11,7 @@ from openai import APIConnectionError
 import yaml
 
 from generation.grasp_hammer import candidate_to_mount
+from generation.grippers import GRIPPERS, OMNIPICKER, OP3
 from generation.prepare import export_scene_context
 from mapping.omnipicker_adapter import gripper_description, home_gripper_reference, load_gripper_home
 from vlm_prior_dataset.adapters.hammer import _model_geometry, _rotation, _tool_frame
@@ -23,28 +24,31 @@ from vlm_reward.rgbd_context import hand_image_inputs, rgbd_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 RETRIEVE_PRIORS_PROMPT = (ROOT / "vlm_prior_dataset/prompts/retrieve_priors.md").read_text(encoding="utf-8").strip()
-GRIPPER_PROMPT = (ROOT / "vlm_reward/prompts/gripper_characteristics.md").read_text(encoding="utf-8").strip()
+GRIPPER_PROMPT = (ROOT / "vlm_reward/prompts/omnipicker-3_characteristics.md").read_text(encoding="utf-8").strip()
 
-PROMPT = f"""你是本项目 OmniPicker 夹爪的锤子抓姿生成器。
+PROMPT = f"""你是本项目 OmniPicker-3 平行夹爪的锤子抓姿生成器。
 按以下四步生成适合抓住锤柄、稳定抬升并完成固定三次敲击轨迹的完整抓姿：
 1. 场景理解：读取第一张图像（初始深度伪彩图），结合 depth_camera 相机标定恢复相机视野内的三维场景，
 辨识锤柄、锤头、支架和台面的位置、摆放状态与周围净空；场景判断只依据深度信息。
-2. 夹爪特性理解：读取第二张图像（OmniPicker 夹爪连杆与关节结构图，home 张开姿态）与 auxiliary_info.gripper，
-结合下文“OmniPicker 欠驱动夹爪特性”，理解单执行器对称耦合、被动扭簧与闭环连杆如何决定夹爪闭合与欠驱动包络。
+2. 夹爪特性理解：读取第二张图像（OmniPicker-3 夹爪连杆、关节与弹簧配置说明图，home 张开姿态）与 auxiliary_info.gripper，
+结合下文“OmniPicker-3（OP3 P0）单自由度平行夹爪特性”，理解唯一主动移动副 joint1、被动铰链、近似平行四边形闭环连杆
+与全关节无弹簧配置如何决定双指同步平动闭合与平行平贴夹持。
 3. 抓姿知识学习：读取 anygrasp_candidates 中 AnyGrasp 预生成的全部抓姿，归纳它们在本场景中的
 位置分布、接近与开口方向、宽度、深度和评分规律，作为抓姿生成的几何知识，而非仅从中挑选。
-4. 先验融合生成：结合 retrieved_priors 中的先验知识与夹爪欠驱动特性，在学到的抓姿规律上生成最终完整抓姿，
+4. 先验融合生成：结合 retrieved_priors 中的先验知识与平行夹爪机构特性，在学到的抓姿规律上生成最终完整抓姿，
 结果可以不同于任何单个候选。
 图像按 reference_image_counts 的顺序排列：depth 为初始深度伪彩图，gripper 为夹爪结构图（仅用于理解机构，不是场景观测）。
-auxiliary_info.gripper 来自夹爪 XML 的 home 张开状态：joints 为关节及 home 角度，passive_springs 为被动扭簧，
-equalities 为闭环与耦合约束，actuators 为单执行器及控制范围，keypoints_G_m 按 keypoint_names 给出夹爪基座坐标系 G
+auxiliary_info.gripper 来自夹爪 XML 的 home 张开状态：joints 为关节类型、主被动属性与 home 位姿（移动副单位为米 home_position_m，
+旋转副单位为弧度 home_angle_rad），passive_springs 为被动弹簧列表（OmniPicker-3 全关节无弹簧为空），
+equalities 为闭环 connect 约束，actuators 为单执行器及控制范围，keypoints_G_m 按 keypoint_names 给出夹爪基座坐标系 G
 下的关键点（米，+Z 为接近轴，与候选 mount_pose_world 局部 +Z 一致），links 与 loop_links 为关键点连接关系，
 reference_rotation 第 0 列为 G 系闭合方向，home_tcp_offset_G_m 为 home 时两指尖接触点中点，max_aperture_m 为 home 指尖间距。
-夹爪特性与输出的对应：rotations 列 1（开口闭合方向）对应窄指与宽指指尖的对向方向，列 0 为夹爪接近方向；
-widths 决定闭合前的指尖开口；translations 与 depths 沿列 0 共同决定锤柄相对指尖连杆、闭环连杆 NL/WL 与基座前端的深入位置。
-锤柄进入闭环连杆可触及的区域并阻挡其内收时，指尖连杆才会继续内收形成欠驱动包络；锤柄只位于指尖附近时通常只形成指尖捏持。
-是否以及如何利用欠驱动包络、基座支撑与宽窄指差异，由你结合锤柄尺寸、深度图净空、接近与闭合路径的碰撞风险
-以及抬升和挥击中的持锤载荷自主决定。
+夹爪特性与输出的对应：rotations 列 1（开口闭合方向）对应双侧对称平行指垫的对向方向（hand_narrow_* 与 hand_wide_* 仅为接口兼容命名，
+两指几何与摩擦完全对称），列 0 为夹爪接近方向；widths 决定闭合前的指尖预张开度（开度越大，外侧肘部横向跨度越宽且闭合时指尖沿接近轴前伸越明显）；
+translations 与 depths 沿列 0 共同决定锤柄相对平行指垫（proximal/distal/tip）、内侧连杆（link17/link27）与基座前端的深入位置。
+OmniPicker-3 不具备欠驱动回勾包络功能：应使锤柄充分落入双侧对称指垫的平直主夹持区（distal 及 tip 近端）形成稳固平贴夹持，
+避免仅靠尖端浅捏，也避免过深触碰内侧连杆或基座前端导致单自由度同步闭合受阻。
+如何权衡有效平行夹持深度、预张开度、深度图净空、接近与闭合路径的碰撞风险以及抬升和挥击中的持锤载荷，由你自主决定。
 
 {GRIPPER_PROMPT}
 
@@ -130,8 +134,9 @@ def gripper_geometry(profile):
     return dict(closing_axis=reference[:, 0], max_aperture_m=float(np.linalg.norm(tips[1] - tips[0])))
 
 
-def prepare_scene(bank, scene_id, model, profile, gripper, data_file, scene_file, depth_offset=0.0):
-    export_scene_context(data_file, scene_id, scene_file)
+def prepare_scene(bank, scene_id, model, profile, gripper, data_file, scene_file, depth_offset=0.0,
+                  *, gripper_name=OMNIPICKER):
+    export_scene_context(data_file, scene_id, scene_file, gripper=gripper_name)
     visual = json.loads(scene_file.read_text())
     np.save(scene_file.parent / visual["depth"], bank["depth"][scene_id, 0])
     visual.update(**{key: bank[key][scene_id].tolist() for key in
@@ -158,14 +163,14 @@ def grasp_request(context, visual, priors, gripper_info, gripper_image_count=1):
     return request, schema
 
 
-def grasp_decision(scene_id, result, extra_depth):
+def grasp_decision(scene_id, result, extra_depth, *, gripper=OMNIPICKER):
     final_grasp = {key: np.asarray([result[key]]) for key in ("translations", "rotations", "widths", "depths")}
-    execution_pose = candidate_to_mount(final_grasp, 0, extra_depth=extra_depth)
+    execution_pose = candidate_to_mount(final_grasp, 0, extra_depth=extra_depth, gripper=gripper)
     return dict(scene_id=scene_id, **result, execution_pose={key: np.asarray(value).tolist()
                                                              for key, value in execution_pose.items()})
 
 
-def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
+def generate_grasps(data_file, scenes, models, knowledge, config_file, *, gripper_name=OP3,
                     concurrency=4, extra_depth=0.03, previous=(), save=None):
     """沿用已有抓姿，逐场景生成并保存缺少的抓姿。"""
     decisions = {item["scene_id"]: item for item in previous}
@@ -177,11 +182,21 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
         bank = dict(source)
     config = None if os.environ.get("CODEX_VLM_SOCKET") else yaml.safe_load(config_file.read_text())
     profile = json.loads((ROOT / "vlm_prior_dataset/profiles/hammer.json").read_text())
+    profile["gripper_profile"].update(
+        id="omnipicker3_parallel_two_finger" if gripper_name == OP3 else "omnipicker_underactuated_two_finger",
+        model_xml=str(GRIPPERS[gripper_name].xml.relative_to(ROOT)),
+    )
     depth_offset = extra_depth - profile["gripper_profile"]["candidate_extra_depth_m"]
     profile["gripper_profile"]["candidate_extra_depth_m"] = extra_depth
-    prompt = PROMPT.replace("0.03", f"{extra_depth:g}")
+    prompt = PROMPT
+    if gripper_name == OMNIPICKER:
+        legacy_gripper_prompt = (ROOT / "vlm_reward/prompts/gripper_characteristics.md").read_text(encoding="utf-8").strip()
+        prompt = prompt.replace(GRIPPER_PROMPT, legacy_gripper_prompt)
+    prompt = prompt.replace("0.03 米", f"{extra_depth:g} 米").replace("+0.03)", f"+{extra_depth:g})")
     gripper = gripper_geometry(profile)
-    gripper_images = hand_image_inputs(ROOT / "data/gripper_picture")
+    gripper_image = ("data/gripper_picture/omnipicker3.png" if gripper_name == OP3
+                     else "data/gripper_picture/omnipicker.png")
+    gripper_images = hand_image_inputs(ROOT / gripper_image)
     gripper_info = dict(gripper_description(ROOT / profile["gripper_profile"]["model_xml"]),
                         max_aperture_m=gripper["max_aperture_m"])
     pending = {}
@@ -192,7 +207,7 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
         if error is not None:
             return scene_id, error
         result, _ = future.result()
-        decisions[scene_id] = grasp_decision(scene_id, result, extra_depth)
+        decisions[scene_id] = grasp_decision(scene_id, result, extra_depth, gripper=gripper_name)
         if save is not None:
             save([decisions[scene_id] for scene_id in scenes if scene_id in decisions])
         print(f"vlm_prior: scene={scene_id}, candidate={result['candidate_id']}", flush=True)
@@ -202,7 +217,8 @@ def generate_grasps(data_file, scenes, model, knowledge, config_file, *,
         for scene_id in remaining:
             scene_file = Path(temporary) / f"scene_{scene_id:04d}.json"
             context, visual, images = prepare_scene(
-                bank, scene_id, model, profile, gripper, data_file, scene_file, depth_offset)
+                bank, scene_id, models[bank["hammer_model_id"][scene_id]], profile, gripper, data_file,
+                scene_file, depth_offset, gripper_name=gripper_name)
             priors = retrieve_priors(knowledge)["retrieved_priors"]
             request, schema = grasp_request(context, visual, priors, gripper_info, len(gripper_images))
             future = pool.submit(design, config, prompt, request, images + gripper_images,

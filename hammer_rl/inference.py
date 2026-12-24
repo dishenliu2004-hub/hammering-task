@@ -14,7 +14,8 @@ def load_models(checkpoint, device="cuda:0", *, with_critic=False):
     saved = json.loads((checkpoint.parent / "run_config.json").read_text())
     weights = torch.load(checkpoint, map_location="cpu", weights_only=False)
     cfg = saved["rl"]
-    obs = TensorDict({"privileged": torch.zeros(1, 87, device=device)}, batch_size=[1])
+    obs_dim = weights["actor_state_dict"]["obs_normalizer._mean"].shape[-1]
+    obs = TensorDict({"privileged": torch.zeros(1, obs_dim, device=device)}, batch_size=[1])
 
     def build(name, output_dim):
         model_cfg = cfg[name]
