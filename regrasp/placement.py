@@ -96,10 +96,12 @@ def observe(env, source):
     sample = capture_scene_state(model, data)
     captured, frame = capture_observation(data, CameraRGBPointCloud(model))
     sample.update(captured, source_type=source["source_type"][0], hammer_model_id=source["hammer_model_id"][0])
-    grasps, _ = generate_sdk_grasps(model, data, frame, convert_first=False, apply_nms=False, allow_empty=True)
+    gripper = env.cfg.gripper
+    grasps, _ = generate_sdk_grasps(model, data, frame, convert_first=False, apply_nms=False, allow_empty=True,
+                                    gripper=gripper)
     if not len(grasps["scores"]):
         return None
-    candidates = prepare_candidates(grasps, sample, 30)
+    candidates = prepare_candidates(grasps, sample, 30, gripper=gripper)
     return dict(bank_arrays([sample], candidates, [0, len(candidates)]),
                 split=source["split"], hammer_head_extra_mass=source["hammer_head_extra_mass"])
 
@@ -263,14 +265,11 @@ def grasps(g, bank, candidates, temporary_ids):
     return viable
 
 
-def moves(g, grips, poses, recommendation, tried):
+def moves(g, grips, poses, scores, tried):
     pairs = []
     for i, rest in enumerate(poses):
-        kind = recommendation["contacts"][i]["kind"]
-        match = int(kind in recommendation["desired_support"])
         accessible = accessibility(g, rest)
-        # 重端低撑时柄抵挡板内侧，释放位同时沿支架 +X 留出间隙。
-        release = shifted(rest, [PLACEMENT_GAP if kind == 1 else 0, 0, PLACEMENT_GAP])
+        release = shifted(rest, [0, 0, PLACEMENT_GAP])
         # 各轮的推荐编号独立，按实际目标位姿识别已尝试的组合。
         previous = []
         for old in tried:
@@ -295,7 +294,28 @@ def moves(g, grips, poses, recommendation, tried):
             length = sum(np.linalg.norm(b[:3, 3] - a[:3, 3]) for a, b in zip(route, route[1:]))
             minimum = min(grip["feed"], grip["gap"], carry, exit_gap)
             pairs.append(dict(grip=grip, goal_id=i, release=release, rest=rest,
-                              rank=(-match, -accessible, -minimum, grip["torque"], length)))
+                              rank=(-float(scores[i]), -accessible, -minimum, grip["torque"], length)))
+    return sorted(pairs, key=lambda pair: pair["rank"])
+
+
+def vlm_grip(g, decision):
+    """按本轮 VLM 抓姿生成搬放抓取路径，不做候选净空筛选。"""
+    mount = decision["execution_pose"]
+    pose = transform(mount["mount_pos"], mount["mount_quat"])
+    pregrasp = transform(mount["pregrasp_pos"], mount["mount_quat"])
+    return dict(candidate_id=decision["candidate_id"], path=approach_path(g.start, pregrasp) + [pose],
+                ctrl=mount["gripper_open_ctrl"], relative=np.linalg.solve(pose, g.hammer),
+                lift=[pose, shifted(pose, [0, 0, 0.025])])
+
+
+def targets(g, grip, poses, scores, tried):
+    """抓姿固定时，按未尝试优先、网络置信度和柄部可达性对目标排序，不因净空跳过。"""
+    pairs = []
+    for i, rest in enumerate(poses):
+        repeated = any(d < 0.015 and a < np.deg2rad(5)
+                       for d, a in (displacement(old["rest"], rest) for old in tried))
+        pairs.append(dict(grip=grip, goal_id=i, rest=rest, release=shifted(rest, [0, 0, PLACEMENT_GAP]),
+                          rank=(int(repeated), -float(scores[i]), -float(accessibility(g, rest)))))
     return sorted(pairs, key=lambda pair: pair["rank"])
 
 

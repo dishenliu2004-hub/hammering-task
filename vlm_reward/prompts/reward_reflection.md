@@ -2,7 +2,7 @@
 
 任务背景：策略在每个回合仅做一次抓姿残差决策，随后沿固定轨迹自动执行闭合、抬升、搬运、三次锤击、两次恢复与卸载。每轮 PPO 从上一轮最佳 checkpoint 续训。
 
-随请求输入的图像是按 `task.frame_index` 排列的动态任务阶段回放帧。
+随请求输入的第一张图像是夹爪连杆、关节与弹簧配置说明图（`data/gripper_picture/` 下与当前夹爪对应的图片），其后的图像是按 `task.frame_index` 排列的动态任务阶段回放帧。评估与设计奖励时请结合上文夹爪特性说明与该结构图。
 
 ## 1. 阅读之前版本奖励函数的训练效果并进行评估
 
@@ -10,7 +10,7 @@
 
 在评估和设计奖励函数时，**请务必阅读 `evaluation.history` 中之前各版本奖励函数的定义及其训练效果**（包含各历史轮次的 `recipe_id`、`recipe` 完整公式与理由、`task_metrics`、`metrics_summary`、历史评价与 `update_reward` 决策），并与本轮 `current_recipe` 及本轮评估反馈（`evaluation.task_metrics`、`task` 和全部图像）结合分析。
 
-在 `evaluation.task` 中纵向对比之前各版本与本轮的训练表现，分析不同版本奖励函数的设计改动如何影响了训练效果。核心任务指标中，`task_success` 为反馈集中三次均有效命中且卸载结束前仍持有锤子的回合比例，`mean_force` 为全反馈集三次有效窗口力总和除以有效命中总次数（单位 N，零命中时为 `null`）。你可以自由结合 `task.metrics_summary`、`task.episode_metrics`（含 `hit_count`、`lift_height`、`drop`、`reward`、`vlm_signal_*`、`vlm_metric_*`）与回放图像进行跨模态因果诊断，无须拘泥于固定评价模板。
+在 `evaluation.task` 中纵向对比之前各版本与本轮的训练表现，分析不同版本奖励函数的设计改动如何影响了训练效果。核心任务指标中，`task_success` 为反馈集中三次均有效命中的回合比例（反馈集为完整评估回放，不因脱手提前终止，命中判定不检查持锤状态，需结合 `drop` 判断），`mean_force` 为全反馈集三次有效窗口力总和除以有效命中总次数（单位 N，零命中时为 `null`）。你可以自由结合 `task.metrics_summary`、`task.episode_metrics`（含 `hit_count`、`lift_height`、`drop`、`reward`、`vlm_signal_*`、`vlm_metric_*`）与回放图像进行跨模态因果诊断，无须拘泥于固定评价模板。
 
 ## 2. 根据历史与当前训练效果自主决定是否修改奖励函数并自由探索
 

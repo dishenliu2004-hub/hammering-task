@@ -1,6 +1,7 @@
 """单场景离线抓前调姿与三击评估。"""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
@@ -12,6 +13,7 @@ import torch
 import yaml
 from mjlab.envs import ManagerBasedRlEnv
 
+from generation.grippers import GRIPPERS, OMNIPICKER, OP3
 from generation.measurements import evaluation_summary, write_evaluation_csv
 from generation.resets import bind_candidates, restore_scene_state
 from hammer_rl.env_cfg import make_env_cfg
@@ -19,11 +21,12 @@ from hammer_rl.vlm_grasp_selection import generate_grasps as generate_vlm_grasps
 from hammer_rl.vlm_grasp_selection import ROOT, grasp_request, gripper_geometry, prepare_scene
 from mapping.omnipicker_adapter import gripper_description
 from vlm_prior_dataset.retrieve import retrieve_priors
-from vlm_prior_dataset.schema import STRING, VECTOR, array_schema, object_schema
+from vlm_prior_dataset.schema import STRING, array_schema, object_schema
 from vlm_reward.api_client import design
 from vlm_reward.rgbd_context import hand_image_inputs
-from .placement import approach_path, drive, geometry, grasps, move, moves, observe, transform
-from .ranker import CONTACT_FIELDS, load, predict
+from .collect import FEATURE_PROMPT, FEATURE_SCHEMA, GRIPPER_IMAGE, OP3_PROFILE, PROFILE
+from .placement import approach_path, drive, geometry, move, observe, targets, transform, vlm_grip
+from .ranker import extract_contact_cloud, load, pack_tool_features, predict
 
 PLACEMENT_PROMPT = """根据可见支撑、柄部两侧和下方空间、夹爪进给方向、闭合包络及抬升条件，
 判断当前摆放能否支持抓取后连续敲击三次并保持。逐条匹配 retrieved_priors 的 applicability 与 limitations，
@@ -31,26 +34,30 @@ PLACEMENT_PROMPT = """根据可见支撑、柄部两侧和下方空间、夹爪�
 区分摆放整体与最高分候选。最高分候选受阻时，先寻找其他可用握区。对看不见的间隙保留不确定性。
 可直接正式抓取为 good，受条件限制为 conditional，摆放不适合抓取为 poor。只返回约定的 JSON。"""
 
-CONTACT_PROMPT = """根据当前摆放评估 assessment、深度图、夹爪结构、AnyGrasp 候选及 retrieved_priors，
-为后续正式抓取推荐锤子与支架的目标接触点。综合先验的适用条件和局限，让握区下方留空且两端稳定支撑。
-temporary_ids 给出适合短程搬放的 candidate_id，desired_support 给出优先的支撑类型。
-kind=1 为锤头落底板、锤柄抵挡板内侧，kind=2 为锤头搭挡板上沿、锤柄落底板。
-scene.support_geometry.parts 依次为挡板和底板，size_m 为半尺寸，位姿四元数为 xyzw。
-contacts 中每套方案含两对对应点。head_object 和 handle_object 分别为锤头和锤柄表面接触点，
-用 tool 局部坐标表示；head_support 和 handle_support 为它们在支架上的对应点，用支架局部坐标表示。
-所有坐标为米制 [x,y,z]，同一组对应点应能由同一个刚体位姿对齐。
-参考 contact_examples 中的真实接触关系和尺寸，自由生成连续坐标，可沿支架调整位置。
-返回所有推荐的不同组合，数量不限。只返回约定的 JSON。"""
-PROFILE = json.loads((ROOT / "vlm_prior_dataset/profiles/hammer.json").read_text())
+CONTACT_PROMPT = """根据当前摆放评估 assessment，为后续正式抓取推荐新的放置区域。
+temporary_ids 为兼容占位字段，给出适合短程搬放的 candidate_id；实际搬放固定使用本轮 grasp_selection 抓姿。""" + FEATURE_PROMPT
 
 
-def assess(args, bank, snapshot, model):
-    gripper = gripper_geometry(PROFILE)
-    context, visual, images = prepare_scene(bank, 0, model, PROFILE, gripper, snapshot,
-                                            snapshot.with_suffix(".json"))
+def gripper_profile(name):
+    if name == OP3:
+        return OP3_PROFILE, ROOT / "data/gripper_picture/omnipicker3.png"
+    return PROFILE, GRIPPER_IMAGE
+
+
+def vlm_grasp(env, args, snapshot):
+    return generate_vlm_grasps(snapshot, [0], {env.cfg.hammer_model_id: env.sim.mj_model},
+                               args.knowledge, args.vlm_config, gripper_name=env.cfg.gripper, concurrency=1)[0]
+
+
+def assess(args, bank, snapshot, env):
+    """同一轮内并发发起摆放判断与 VLM 抓姿生成。"""
+    profile, image = gripper_profile(args.gripper)
+    gripper = gripper_geometry(profile)
+    context, visual, images = prepare_scene(bank, 0, env.sim.mj_model, profile, gripper, snapshot,
+                                            snapshot.with_suffix(".json"), gripper_name=args.gripper)
     priors = retrieve_priors(args.knowledge)["retrieved_priors"]
-    hand = hand_image_inputs(ROOT / "data/gripper_picture")
-    info = dict(gripper_description(ROOT / PROFILE["gripper_profile"]["model_xml"]),
+    hand = hand_image_inputs(image)
+    info = dict(gripper_description(ROOT / profile["gripper_profile"]["model_xml"]),
                 max_aperture_m=gripper["max_aperture_m"])
     request, selection = grasp_request(context, visual, priors, info, len(hand))
     config = None if os.environ.get("CODEX_VLM_SOCKET") else yaml.safe_load(args.vlm_config.read_text())
@@ -59,20 +66,21 @@ def assess(args, bank, snapshot, model):
         prior_refs=array_schema(STRING), placement_reasons=array_schema(STRING),
         visual_limitations=array_schema(STRING))
     images = images + hand
-    assessment, _ = design(config, PLACEMENT_PROMPT, request, images,
-                           schema=schema, name="placement_assessment")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(design, config, PLACEMENT_PROMPT, request, images,
+                              schema=schema, name="placement_assessment")
+        decision = vlm_grasp(env, args, snapshot)
+        assessment, _ = pending.result()
 
-    def recommend(examples):
-        kind = dict(type="integer", enum=[1, 2])
-        contact = object_schema(kind=kind, **dict.fromkeys(CONTACT_FIELDS, VECTOR))
+    def recommend(validate):
         schema = object_schema(temporary_ids=array_schema(selection["properties"]["candidate_id"]),
-                               desired_support=array_schema(kind), contacts=array_schema(contact))
-        inputs = dict(request, assessment=assessment, tool=context["tool"], scene=context["scene"],
-                      contact_examples=examples)
-        result, _ = design(config, CONTACT_PROMPT, inputs, images, schema=schema, name="placement_contacts")
+                               **FEATURE_SCHEMA["properties"])
+        inputs = dict(request, assessment=assessment, tool=context["tool"], scene=context["scene"])
+        result, _ = design(config, CONTACT_PROMPT, inputs, images, schema=schema, name="placement_contacts",
+                           validate=validate)
         return result
 
-    return assessment, context["anygrasp_candidates"], recommend
+    return assessment, decision, recommend, gripper["max_aperture_m"]
 
 
 def single_scene(source, root):
@@ -118,7 +126,7 @@ def scenes(args):
             for hammer_id, index in zip(model_ids.tolist(), first):
                 np.savez(snapshot, **single_scene(source, roots[index]))
                 cfg = make_env_cfg(float(source["hammer_head_extra_mass"]), data_file=snapshot,
-                                   hammer_model_id=hammer_id, num_envs=1, split=args.split,
+                                   gripper=args.gripper, hammer_model_id=hammer_id, num_envs=1, split=args.split,
                                    seed=args.seed, training=False)
                 cfg.randomize_physics = cfg.auto_reset = False
                 cfg.events.pop("physics")
@@ -156,9 +164,7 @@ def metrics(env):
     return values
 
 
-def direct(env, args, snapshot, log):
-    decision = generate_vlm_grasps(snapshot, [0], env.sim.mj_model, args.knowledge,
-                                   args.vlm_config, concurrency=1)[0]
+def direct(env, decision, log):
     log.update(formal_candidate_id=decision["candidate_id"], execution_pose=decision["execution_pose"])
     execute(env, decision)
     log.update(action="DIRECT", end_time=float(env.sim.data.time[0]))
@@ -183,31 +189,41 @@ def episode(env, args, snapshot, bank, network, rounds):
     tried = []
     if not args.max_adjustments:
         rounds.append(dict(candidates=len(bank["scores"])))
-        direct(env, args, snapshot, rounds[-1])
+        direct(env, vlm_grasp(env, args, snapshot), rounds[-1])
         return "formal", 0
     while True:
-        assessment, candidates, recommend = assess(args, bank, snapshot, env.sim.mj_model)
-        log = dict(assessment=assessment, candidates=len(candidates),
+        assessment, decision, recommend, aperture = assess(args, bank, snapshot, env)
+        log = dict(assessment=assessment, candidates=len(bank["scores"]), grasp_candidate_id=decision["candidate_id"],
                    start_time=float(env.sim.data.time[0]), action="STOP")
         rounds.append(log)
         if assessment["placement_suitability"] == "good" or len(tried) >= args.max_adjustments:
             break
 
-        recommendation = recommend(network[1]["examples"])
-        poses = predict(network, recommendation["contacts"])
         g = geometry(env)
-        grips = grasps(g, bank, candidates, recommendation["temporary_ids"])
-        pairs = moves(g, grips, poses, recommendation, tried)
+
+        def cloud(result):
+            return extract_contact_cloud(bank["depth"][0, 0], bank["intrinsics"][0],
+                                         bank["camera_pos"][0], bank["camera_quat"][0],
+                                         g.support, result["contact_regions"])
+
+        def check(result):
+            try:
+                cloud(result)
+            except IndexError as exc:
+                raise ValueError("contact_regions 未覆盖任何可见深度点，请调整支架局部系下的区域中心和半尺寸") from exc
+
+        recommendation = recommend(check)
+        tool_feat = pack_tool_features(recommendation["tool_info"], aperture)
+        poses, scores = predict(network, tool_feat, cloud(recommendation))
+        pair = targets(g, vlm_grip(g, decision), poses, scores, tried)[0]
         log.update(T_SO=np.linalg.solve(g.support, g.hammer).tolist(), recommendation=recommendation,
-                   predicted_T_SO=poses.tolist(), feasible_moves=len(pairs))
-        if not pairs:
-            break
-        tried.append(pairs[0])
-        bank, reason = adjust(env, g, pairs[0], log, bank, snapshot)
+                   predicted_T_SO=poses.tolist(), scores=scores.tolist())
+        tried.append(pair)
+        bank, reason = adjust(env, g, pair, log, bank, snapshot)
         if bank is None:
             return reason, len(tried)
 
-    direct(env, args, snapshot, log)
+    direct(env, decision, log)
     return "formal", len(tried)
 
 
@@ -227,6 +243,7 @@ def main():
     parser.add_argument("--scene-id", type=int)
     parser.add_argument("--knowledge", type=Path, default=Path("weight/prior_dataset/v1/prior_knowledge.jsonl"))
     parser.add_argument("--vlm-config", type=Path, default=Path("vlm_reward/configs/vlm_qwen38_flash.yaml"))
+    parser.add_argument("--gripper", choices=GRIPPERS, default=OMNIPICKER, help="场景库与权重对应的夹爪，默认 %(default)s")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, required=True)

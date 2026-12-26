@@ -17,7 +17,7 @@ from vlm_prior_dataset.retrieve import retrieve_priors
 from .api_client import design
 from .program import MATH, RewardProgram
 from .reward_schema import PROGRAM_VERSION, reflection_schema
-from .rgbd_context import image_input
+from .rgbd_context import hand_image_inputs, image_input
 from .signals import SIGNALS
 
 ROOT = Path(__file__).resolve().parent
@@ -70,21 +70,26 @@ def train(args):
     return checkpoint.with_name("model_best.pt")
 
 
-def reflect(config, recipe, feedback_dir, recipe_id, *, knowledge_file, version, history):
+def reflect(config, recipe, feedback_dir, recipe_id, *, knowledge_file, version, history, gripper):
     frames = feedback_dir / "frames"
     index = json.loads((frames / "index.json").read_text())
     with np.load(feedback_dir / "metrics.npz") as metrics:
         task = feedback_context(metrics, index)
     task_metrics = {name: task["metrics_summary"][name]["mean"] for name in TASK_METRICS}
     generation = recipe["generation"]
-    images = list(frame_image_inputs(frames, index))
+    gripper_image = "omnipicker3.png" if gripper == OP3 else "omnipicker.png"
+    images = [*hand_image_inputs(ROOT.parent / "data/gripper_picture" / gripper_image),
+              *frame_image_inputs(frames, index)]
     recipe_fields = ("operators", "metrics", "reward", "mapping_prior", "rationale")
     current_program = {k: recipe[k] for k in ("recipe_id", *recipe_fields) if k in recipe}
     context = dict(task_id=recipe["task_id"], description=generation["description"],
                    signals=SIGNALS, math_functions=sorted(MATH), current_recipe=current_program, task=task,
                    evaluation=dict(task_metrics=task_metrics, history=history.copy()))
     context.update(retrieve_priors(knowledge_file))
-    prompt = (ROOT / config["reflection_prompt"]).read_text(encoding="utf-8")
+    gripper_prompt = ("prompts/omnipicker-3_characteristics.md" if gripper == OP3
+                      else "prompts/gripper_characteristics.md")
+    prompt = (ROOT / gripper_prompt).read_text(encoding="utf-8")
+    prompt += "\n\n" + (ROOT / config["reflection_prompt"]).read_text(encoding="utf-8")
     prompt += "\n\n" + (ROOT / "prompts/reward_program.md").read_text(encoding="utf-8")
     result, response_id = design(config, prompt, context, images,
                                  schema=reflection_schema(), name="reward_reflection",
@@ -164,7 +169,7 @@ def main():
         next_recipe_path = output / f"reward_v{version + 1}.json"
         next_recipe, evaluation = reflect(config, recipe, feedback_dir, next_recipe_path.stem,
                                           knowledge_file=prior_dir / "prior_knowledge.jsonl",
-                                          version=version, history=history)
+                                          version=version, history=history, gripper=args.gripper)
         print(f"Evaluation v{version} (recipe={recipe['recipe_id']}, update_reward={evaluation['update_reward']}): "
               f"task={evaluation['task']}", flush=True)
         if version < rounds:

@@ -33,7 +33,7 @@ export MPLBACKEND=Agg
 将 `hand_image` 改为人手抓锤照片文件或仅包含照片的目录路径。生成初始奖励时，按文件名排序读取目录中的全部照片。`mapping` 直接读取 ContactPose 的 `full28_use/hammer` 右手关节和接触热力图，配准到工具规范坐标系并在内存生成三视角编号热力图。同一次 VLM 请求结合人手抓锤照片、三视角接触热力图与夹爪机构参数，给出抓持策略指导、参考先验并设计奖励。数据源和手侧见 `mapping/configs/mapping.yaml`；仿生抓持参考和新奖励程序均保存为 V3.0。 [奖励提示词](../vlm_reward/prompts/reward_design.md)
 
 ```bash
-bank="/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/train_v1_375_light.npz"
+bank="/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/op3/train_v1_375_light_op3.npz"
 run_dir="weight/hammer_rl/runs/vlm_$(date +%Y%m%d_%H%M%S)"
 hand_image="data/grasp_picture"
 env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
@@ -41,7 +41,7 @@ env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
   python -m vlm_reward.reward_designer \
   --hand-image "$hand_image" --data-file "$bank" \
   --description "敲击时保持三次有效命中，尽可能提高每一击的平均力" \
-  --num-envs 2000 \
+  --num-envs 3000 \
   --total-iterations 800 --max-iterations 50 \
   --output-dir "$run_dir"
 ```
