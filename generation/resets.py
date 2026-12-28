@@ -15,6 +15,11 @@ STATE_FIELDS = ("qpos", "qvel", "act", "ctrl", "mocap_pos", "mocap_quat", "eq_ac
                 "qfrc_applied", "xfrc_applied", "qacc_warmstart")
 FINGER_GEOMS = tuple(f"gripper_hand_{side}_fingertip_{part}"
                      for side in ("narrow", "wide") for part in ("proximal", "distal", "tip"))
+OP3_HANDLE_GEOMS = tuple(
+    f"gripper_hand_{side}_{part}"
+    for side in ("narrow", "wide")
+    for part in ("loop_collision", "fingertip_proximal", "fingertip_distal", "fingertip_tip")
+)
 
 
 def initialize_task(env):

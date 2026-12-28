@@ -10,6 +10,9 @@ import numpy as np
 import torch
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 
+from generation.enclosure import (compute_palm_depth_metrics, compute_palm_force,
+                                  op3_slot_depth_score, split_handle_zone_forces)
+
 MAX_OBSERVABLES = 15
 MAX_EXPRESSION_NODES = 80
 PHYSICS_DT = 0.002  # 仅用于给 VLM 的事件时刻说明和配方试算；运行时以环境实际步长为准。
@@ -39,12 +42,24 @@ VECTORS = {
 SCALARS = {
     "t": ("nonneg", 8.0, "s", "距本次尝试开始的时间"),
     "t_window": ("nonneg", 8.0, "s", "距所在窗口起点的时间"),
-    "narrow_force": ("nonneg", 2000.0, "N", "narrow 指侧与锤柄各接触槽中的最大压缩法向力"),
-    "wide_force": ("nonneg", 2000.0, "N", "wide 指侧与锤柄各接触槽中的最大压缩法向力"),
+    "narrow_force": ("nonneg", 2000.0, "N", "narrow 指侧与锤柄全部接触槽（OP3 含内连杆）中的最大压缩法向力"),
+    "wide_force": ("nonneg", 2000.0, "N", "wide 指侧与锤柄全部接触槽（OP3 含内连杆）中的最大压缩法向力"),
     "narrow_force_sum": ("nonneg", 5000.0, "N", "narrow 指侧与锤柄全部接触槽的压缩法向力之和"),
     "wide_force_sum": ("nonneg", 5000.0, "N", "wide 指侧与锤柄全部接触槽的压缩法向力之和"),
-    "narrow_contacts": ("int", 6, "个", "narrow 指侧与锤柄的有效接触槽数（0–6）"),
-    "wide_contacts": ("int", 6, "个", "wide 指侧与锤柄的有效接触槽数（0–6）"),
+    "narrow_contacts": ("int", 8, "个", "narrow 指侧与锤柄的有效接触槽数（0–8，OP3 含内连杆）"),
+    "wide_contacts": ("int", 8, "个", "wide 指侧与锤柄的有效接触槽数（0–8，OP3 含内连杆）"),
+    "narrow_loop_force": ("nonneg", 2000.0, "N", "narrow 侧内连杆（link27，深腔贴掌区）与锤柄的最大压缩法向力"),
+    "wide_loop_force": ("nonneg", 2000.0, "N", "wide 侧内连杆（link17，深腔贴掌区）与锤柄的最大压缩法向力"),
+    "narrow_proximal_force": ("nonneg", 2000.0, "N", "narrow 侧 proximal 近端指垫与锤柄的最大压缩法向力"),
+    "wide_proximal_force": ("nonneg", 2000.0, "N", "wide 侧 proximal 近端指垫与锤柄的最大压缩法向力"),
+    "narrow_distal_force": ("nonneg", 2000.0, "N", "narrow 侧 distal 中远端指垫与锤柄的最大压缩法向力"),
+    "wide_distal_force": ("nonneg", 2000.0, "N", "wide 侧 distal 中远端指垫与锤柄的最大压缩法向力"),
+    "narrow_tip_force": ("nonneg", 2000.0, "N", "narrow 侧 tip 指尖最外端与锤柄的最大压缩法向力"),
+    "wide_tip_force": ("nonneg", 2000.0, "N", "wide 侧 tip 指尖最外端与锤柄的最大压缩法向力"),
+    "palm_gap": ("nonneg", 0.5, "m", "抓持截面柄表距夹爪掌面顶面的净距，贴靠掌面底座为 0，越浅越大"),
+    "center_offset_y": ("nonneg", 0.5, "m", "抓持截面柄心相对两指对称中平面的沿闭合轴偏心距，与抓取深度解耦"),
+    "palm_force": ("nonneg", 2000.0, "N", "夹爪掌面顶面（左右外壳）与锤柄的有效顶靠法向力之和"),
+    "slot_depth_score": ("nonneg", 1.0, "1", "接触槽按深度分档（loop=1.00、proximal=0.85、distal=0.55、tip=0.15）力加权后的弱侧深度分"),
     "bilateral": ("flag", 1, "0/1", "两侧手指同时与锤柄有效接触"),
     "head_force": ("nonneg", 5000.0, "N", "锤头压向目标端面的法向压缩力（沿端面外法向反向投影）"),
     "head_touching": ("flag", 1, "0/1", "锤头与目标端盖存在接触"),
@@ -282,7 +297,7 @@ class _State:
     def grip_actuator_force(self):
         return self.data.actuator_force[:, self.grasp.actuator]
 
-    # 接触。handle_contact 前 6 个槽属于 narrow 侧，后 6 个属于 wide 侧。
+    # 接触。handle_contact 前半槽属于 narrow 侧，后半槽属于 wide 侧（旧夹爪 6+6，OP3 含内连杆 8+8）。
     def _sensor(self, name):
         # mjlab 传感器的 .data 是 Python 层的逐步缓存。训练图把各采样录入不同的 capture_if 分支，
         # 缓存只在首个访问分支里重算；该分支未执行时本分支会读到过期数据。这里直接从当前 sensordata 提取。
@@ -292,36 +307,102 @@ class _State:
     def _handle(self):
         contact = self._sensor("handle_contact")
         force = torch.where(contact.found > 0, contact.force[:, :, 0].clamp_min(0), 0.0)
-        return force, (contact.found > 0) & (contact.force[:, :, 0] > 0)
+        return force, (contact.found > 0) & (contact.force[:, :, 0] > 0), force.shape[-1] // 2
+
+    @cached_property
+    def _handle_zones(self):
+        return split_handle_zone_forces(self._handle[0])[0]
+
+    @cached_property
+    def _palm_depth(self):
+        grasp = self.grasp
+        size = grasp.task.bank["handle_size"][grasp.task.scene_id]
+        return compute_palm_depth_metrics(
+            self.data, grasp.base, grasp.hammer, grasp.narrow, grasp.wide,
+            grasp.enclosure_geometry.support_height, size)
 
     @property
     def narrow_force(self):
-        return self._handle[0][:, :6].amax(-1)
+        force, _, half = self._handle
+        return force[:, :half].amax(-1)
 
     @property
     def wide_force(self):
-        return self._handle[0][:, 6:].amax(-1)
+        force, _, half = self._handle
+        return force[:, half:].amax(-1)
 
     @property
     def narrow_force_sum(self):
-        return self._handle[0][:, :6].sum(-1)
+        force, _, half = self._handle
+        return force[:, :half].sum(-1)
 
     @property
     def wide_force_sum(self):
-        return self._handle[0][:, 6:].sum(-1)
+        force, _, half = self._handle
+        return force[:, half:].sum(-1)
 
     @property
     def narrow_contacts(self):
-        return self._handle[1][:, :6].sum(-1)
+        _, valid, half = self._handle
+        return valid[:, :half].sum(-1)
 
     @property
     def wide_contacts(self):
-        return self._handle[1][:, 6:].sum(-1)
+        _, valid, half = self._handle
+        return valid[:, half:].sum(-1)
+
+    @property
+    def narrow_loop_force(self):
+        return self._handle_zones[:, 0, 0]
+
+    @property
+    def wide_loop_force(self):
+        return self._handle_zones[:, 1, 0]
+
+    @property
+    def narrow_proximal_force(self):
+        return self._handle_zones[:, 0, 1]
+
+    @property
+    def wide_proximal_force(self):
+        return self._handle_zones[:, 1, 1]
+
+    @property
+    def narrow_distal_force(self):
+        return self._handle_zones[:, 0, 2]
+
+    @property
+    def wide_distal_force(self):
+        return self._handle_zones[:, 1, 2]
+
+    @property
+    def narrow_tip_force(self):
+        return self._handle_zones[:, 0, 3]
+
+    @property
+    def wide_tip_force(self):
+        return self._handle_zones[:, 1, 3]
+
+    @property
+    def palm_gap(self):
+        return self._palm_depth[0]
+
+    @property
+    def center_offset_y(self):
+        return self._palm_depth[1]
+
+    @property
+    def palm_force(self):
+        return compute_palm_force(self._sensor("handle_seat_contact"), self.data, self.grasp.enclosure_geometry)
+
+    @property
+    def slot_depth_score(self):
+        return op3_slot_depth_score(self._handle[0])
 
     @property
     def bilateral(self):
-        valid = self._handle[1]
-        return valid[:, :6].any(-1) & valid[:, 6:].any(-1)
+        _, valid, half = self._handle
+        return valid[:, :half].any(-1) & valid[:, half:].any(-1)
 
     @cached_property
     def _head_contact(self):

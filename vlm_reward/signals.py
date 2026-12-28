@@ -6,13 +6,22 @@ import numpy as np
 import torch
 from mjlab.utils.lab_api.math import quat_apply_inverse
 
+from generation.enclosure import (compute_palm_depth_metrics, compute_palm_force,
+                                  op3_slot_depth_score, split_handle_zone_forces)
+
 STAGES = ("closure", "lift", "pre_swing", "strike1", "recovery1", "strike2", "recovery2", "strike3")
 SNAPSHOT_FIELDS = {
     "observed": "此阶段已到达且未越过训练早停点，0/1；未到达时该阶段各列为零",
-    **{f"{side}_{axis}": f"{side} 指尖 site 在锤子局部坐标系的 {axis} 坐标，m"
+    **{f"{side}_{axis}": f"{side} 指尖 site（distal/tip 交界）在锤子局部坐标系的 {axis} 坐标，m"
        for side in ("narrow", "wide") for axis in "xyz"},
-    **{f"{side}_force": f"{side} 指侧与锤柄接触槽的最大压缩法向力，N，无接触为零"
+    **{f"{side}_force": f"{side} 指侧与锤柄全部接触槽（OP3 含内连杆）的最大压缩法向力，N，无接触为零"
        for side in ("narrow", "wide")},
+    "palm_gap": "抓持截面柄表距夹爪掌面顶面的净距，m（贴靠掌面底座为 0，越浅越大）",
+    "center_offset_y": "抓持截面柄心相对两指对称中平面的沿闭合轴偏心距，m（与抓取深度解耦）",
+    "palm_force": "夹爪掌面顶面（左右外壳）与锤柄的有效顶靠法向力之和，N",
+    "slot_depth_score": "接触槽按深度分档（loop=1.00、proximal=0.85、distal=0.55、tip=0.15）力加权后的弱侧深度分，0–1",
+    "deep_force": "双侧深腔区（loop 与 proximal）中较弱侧的最大法向夹持力，N",
+    "tip_force": "两侧指尖最外端（tip）的最大法向力，N",
 }
 OUTCOMES = {
     "lift_height": "抬升末端相对初态的锤子高度增量，m",
@@ -77,13 +86,28 @@ class EpisodeSignals:
         origin, quat = data.xpos[:, grasp.hammer], data.xquat[:, grasp.hammer]
         narrow = quat_apply_inverse(quat, data.site_xpos[:, grasp.narrow] - origin)
         wide = quat_apply_inverse(quat, data.site_xpos[:, grasp.wide] - origin)
-        contact = grasp._env.scene.sensors["handle_contact"].data
+        contact = grasp._env.scene.sensors["handle_contact"]._compute_data()
         forces = torch.where(contact.found > 0, contact.force[:, :, 0].clamp_min(0), 0.0)
+        half = forces.shape[-1] // 2
+        zone_max, _ = split_handle_zone_forces(forces)
+        slot_depth = op3_slot_depth_score(forces)
+        deep_force = zone_max[:, :, :2].amax(-1).amin(-1)
+        tip_force = zone_max[:, :, 3].amax(-1)
+        seat = grasp._env.scene.sensors["handle_seat_contact"]._compute_data()
+        palm_force = compute_palm_force(seat, data, grasp.enclosure_geometry)
+        size = grasp.task.bank["handle_size"][grasp.task.scene_id]
+        palm_gap, center_offset_y = compute_palm_depth_metrics(
+            data, grasp.base, grasp.hammer, grasp.narrow, grasp.wide,
+            grasp.enclosure_geometry.support_height, size)
         # 评估回放会越过训练的提前终止点。之后的物理帧不计入奖励观测。
         observed = (torch.ones_like(grasp.dropped) if index < 2 else
                     (grasp.values["lift_success"] > 0) & ~grasp.dropped)
-        values = torch.cat((observed[:, None], narrow, wide,
-                            forces[:, :6].amax(-1, keepdim=True), forces[:, 6:].amax(-1, keepdim=True)), dim=-1)
+        values = torch.cat((
+            observed[:, None], narrow, wide,
+            forces[:, :half].amax(-1, keepdim=True), forces[:, half:].amax(-1, keepdim=True),
+            palm_gap[:, None], center_offset_y[:, None], palm_force[:, None],
+            slot_depth[:, None], deep_force[:, None], tip_force[:, None],
+        ), dim=-1)
         grasp._store(self.snapshots[:, index], torch.where(observed[:, None], values, 0.0))
 
     def read(self, grasp):

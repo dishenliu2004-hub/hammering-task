@@ -12,7 +12,7 @@ from mjlab.utils.lab_api.math import (axis_angle_from_quat, quat_apply, quat_app
     quat_box_plus, quat_conjugate, quat_error_magnitude, quat_mul)
 
 from .enclosure import (build_enclosure_geometry, build_seating_geometry, compute_enclosure_score,
-                        compute_handle_seating, op3_pad_grip)
+                        compute_handle_seating, compute_palm_depth_metrics, op3_slot_depth_score)
 from .grippers import OP3, PREGRASP_DURATIONS
 from .resets import initialize_task, pregrasp_position
 from .rewards import force_mean_min
@@ -443,17 +443,18 @@ class GraspResidualAction(ActionTerm):
 
     def _handle_contact(self, k):
         contact = self._env.scene.sensors["handle_contact"].data
-        # handle_contact 只检测六个指面与锤柄的接触，每个指面最多保留两个接触槽。
-        # 12 个槽中前 6 个属于 narrow 侧，后 6 个属于 wide 侧；槽内有接触且法向力 > 0
-        # 才算有效。双侧各至少一个有效接触，才能通过 bilateral 判据。
+        # 旧夹爪 12 槽（每侧 proximal/distal/tip 各 2 槽），OP3 16 槽（每侧额外包含 loop_collision 2 槽）。
+        # 前半属 narrow 侧，后半属 wide 侧；双侧各至少一个正压接触才通过 bilateral 判据。
         valid = (contact.found > 0) & (contact.force[:, :, 0] > 0)
         self.valid_contacts = valid
-        self.left, self.right = valid[:, :6].any(-1), valid[:, 6:].any(-1)
+        self.contact_forces = torch.where(valid, contact.force[:, :, 0].clamp_min(0), 0.0)
+        half = valid.shape[-1] // 2
+        self.left, self.right = valid[:, :half].any(-1), valid[:, half:].any(-1)
         self.bilateral = self.left & self.right
 
     def _closure_snapshot(self, k):
         if self._env.cfg.record_shaping_scores:
-            score = (op3_pad_grip(self.valid_contacts) if self.op3 else
+            score = (op3_slot_depth_score(self.contact_forces) if self.op3 else
                      compute_enclosure_score(self._env.sim.data, self.enclosure_geometry, self.palm_frames >= 5))
             self._store(self.closure_enclosure, score)
         self._store(self.values["capture"], (self.left.float() + self.right.float()) / 2)
@@ -490,7 +491,13 @@ class GraspResidualAction(ActionTerm):
                                       * bilateral)
 
         if self.op3:
-            self._store(values["wrap"], self.closure_enclosure * lift)
+            palm_gap, _ = compute_palm_depth_metrics(
+                data, self.base, self.hammer, self.narrow, self.wide,
+                self.enclosure_geometry.support_height, self.task.bank["handle_size"][self.task.scene_id])
+            depth_fit = 1.0 / (1.0 + (palm_gap / 0.03).square())
+            self._store(values["wrap"], torch.where(
+                lift, 0.50 * self.closure_enclosure + 0.30 * depth_fit
+                + 0.10 * values["seat_closure"] + 0.10 * values["seat_lift"], 0.0))
         else:
             self._store(values["wrap"], torch.where(lift, 2 * self.closure_enclosure
                                  + 0.10 * values["seat_closure"] + 0.15 * values["seat_lift"], 0) / 1.5)
@@ -525,8 +532,9 @@ class GraspResidualAction(ActionTerm):
         self._store(values["hold_fraction"], self.hold_fraction())
         self._store(self.grasp_valid, (values["lift_success"] > 0) & bilateral & ~self.dropped)
         self._store(values["grasp_before_swing"], self.grasp_valid)
-        if not self.op3 and self._env.cfg.record_shaping_scores:
-            self._store(values["wrap"], values["wrap"] + 0.25 * self.grasp_valid * values["seat_before_swing"] / 1.5)
+        if self._env.cfg.record_shaping_scores:
+            seat_bonus = (0.20 if self.op3 else 0.25 / 1.5) * self.grasp_valid * values["seat_before_swing"]
+            self._store(values["wrap"], values["wrap"] + seat_bonus)
         # 人工奖励使用初始抓取关系；配方模式沿用闭合结束的相对位姿。
         if self._env.cfg.reward_recipe is not None:
             reference_pos, reference_quat = self.relative_closure_pos, self.relative_closure_quat

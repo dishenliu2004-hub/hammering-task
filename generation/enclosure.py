@@ -6,6 +6,7 @@ import mujoco
 import numpy as np
 from scipy.spatial import ConvexHull
 import torch
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 
 from generation.hammer_geometry import HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY, geom_ids, mesh_vertices
 
@@ -15,6 +16,8 @@ ENC_THETA_MAX_W_DEG = 65.615340743932
 ENCLOSURE_BALANCE = 0.20
 ENCLOSURE_SHAPE_EXPONENT = 0.70
 ENCLOSURE_EPSILON = 1e-8
+# 由深到浅四档接触槽权重：(loop, proximal, distal, tip)。
+OP3_ZONE_WEIGHTS = (1.00, 0.85, 0.55, 0.15)
 
 
 def build_seating_geometry(model):
@@ -31,9 +34,49 @@ def build_seating_geometry(model):
     return SimpleNamespace(base=base, support_height=float(palm_local[:, 2].max()))
 
 
-def op3_pad_grip(valid):
-    """每侧 proximal、distal、tip 各两槽。两侧主夹持面均有正压接触。"""
-    return valid[:, 2:6].any(-1) & valid[:, 8:12].any(-1)
+def split_handle_zone_forces(forces):
+    """将 handle_contact 压缩法向力整理为 (N, 2, 4) 的分区最大力与分区合力，顺序为 (loop, proximal, distal, tip)。"""
+    if forces.shape[-1] == 16:
+        grouped = forces.view(-1, 2, 4, 2)
+        return grouped.amax(-1), grouped.sum(-1)
+    grouped = forces.view(-1, 2, 3, 2)
+    zeros = grouped.new_zeros(grouped.shape[0], 2, 1)
+    return torch.cat((zeros, grouped.amax(-1)), dim=-1), torch.cat((zeros, grouped.sum(-1)), dim=-1)
+
+
+def op3_slot_depth_score(forces):
+    """按深度分档（loop=1.00, proximal=0.85, distal=0.55, tip=0.15）对双侧接触力加权并取较弱侧得分。"""
+    _, zone_sum = split_handle_zone_forces(forces)
+    w0, w1, w2, w3 = OP3_ZONE_WEIGHTS
+    total = zone_sum.sum(-1)
+    weighted = (w0 * zone_sum[:, :, 0] + w1 * zone_sum[:, :, 1]
+                + w2 * zone_sum[:, :, 2] + w3 * zone_sum[:, :, 3]) / total.clamp_min(1e-6)
+    side_score = torch.where(total > 0, weighted, 0.0)
+    return torch.minimum(side_score[:, 0], side_score[:, 1])
+
+
+op3_pad_grip = op3_slot_depth_score
+
+
+def compute_palm_depth_metrics(data, base_id, hammer_id, narrow_site, wide_site, support_height, handle_size):
+    """计算抓持截面柄表距掌面顶面的净距 palm_gap（贴掌为 0）及与深度解耦的闭合轴偏心距 center_offset_y。"""
+    base_pos = data.xpos[:, base_id]
+    base_quat = data.xquat[:, base_id]
+    base_z = data.xmat[:, base_id].reshape(-1, 3, 3)[:, :, 2]
+    palm_world = base_pos + support_height * base_z
+    hammer_pos = data.xpos[:, hammer_id]
+    hammer_quat = data.xquat[:, hammer_id]
+    mid_world = 0.5 * (data.site_xpos[:, narrow_site] + data.site_xpos[:, wide_site])
+    mid_h = quat_apply_inverse(hammer_quat, mid_world - hammer_pos)
+    handle_radius = handle_size[:, 0]
+    handle_half_length = handle_size[:, 1]
+    axis_pt_h = torch.zeros_like(mid_h)
+    axis_pt_h[:, 0] = mid_h[:, 0].clamp(-handle_half_length, handle_half_length)
+    handle_world = hammer_pos + quat_apply(hammer_quat, axis_pt_h)
+    rel_g = quat_apply_inverse(base_quat, handle_world - palm_world)
+    palm_gap = torch.where(rel_g[:, 2] >= 0.0, (rel_g[:, 2] - handle_radius).clamp_min(0.0), -rel_g[:, 2])
+    center_offset_y = rel_g[:, 1].abs()
+    return palm_gap, center_offset_y
 
 
 def build_enclosure_geometry(model, device):
@@ -66,14 +109,24 @@ def build_enclosure_geometry(model, device):
                                dtype=torch.float32, device=device))
 
 
-def compute_handle_seating(contact, data, geometry):
-    """锤柄在基座前端面承受至少 0.1 N，位置容差 2 mm，法向偏角不超过 30°。"""
+def _palm_top_mask(contact, data, geometry):
+    """基座前端支撑面（±2 mm 高度容差、法向偏角 ≤ 30°）上的有效接触掩码。"""
     axis = data.xmat[:, geometry.base].reshape(-1, 3, 3)[:, :, 2]
     height = ((contact.pos - data.xpos[:, geometry.base, None]) * axis[:, None]).sum(-1)
     alignment = (contact.normal * axis[:, None]).sum(-1)
-    return ((contact.found > 0) & (contact.force[:, :, 0].abs() >= 0.1)
+    return ((contact.found > 0)
             & ((height - geometry.support_height).abs() <= 0.002)
-            & (alignment >= 3**0.5 / 2)).any(-1)
+            & (alignment >= 3**0.5 / 2))
+
+
+def compute_handle_seating(contact, data, geometry):
+    """锤柄在基座前端面承受至少 0.1 N，位置容差 2 mm，法向偏角不超过 30°。"""
+    return (_palm_top_mask(contact, data, geometry) & (contact.force[:, :, 0].abs() >= 0.1)).any(-1)
+
+
+def compute_palm_force(contact, data, geometry):
+    """锤柄在基座前端支撑面上的有效顶靠法向力之和（N）。"""
+    return torch.where(_palm_top_mask(contact, data, geometry), contact.force[:, :, 0].clamp_min(0), 0.0).sum(-1)
 
 
 def _segment_union_inside_length(origin, direction, length_m, convex_parts):

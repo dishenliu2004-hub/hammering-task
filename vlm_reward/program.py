@@ -197,6 +197,10 @@ def _signal_range(name, prior):
         return "const", prior["u_mean_RL" if name == "prior_u" else "u_sigma_RL"]
     if name.startswith("prior_axis_"):
         return "const", prior["closing_axis_O"]["xyz".index(name[-1])]
+    if name.endswith(("_palm_gap", "_center_offset_y")):
+        return "nonneg", 0.5
+    if name.endswith("_slot_depth_score"):
+        return "between", (0.0, 1.0)
     if name.endswith(("_x", "_y", "_z")) or name == "lift_height":
         return "signed", 0.5
     if name.startswith(("hit_time_", "hold_time")):

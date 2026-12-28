@@ -18,7 +18,7 @@ from mjlab.scene import SceneCfg
 from mjlab.sensor import ContactSensorCfg, ContactMatch
 from mjlab.sim import MujocoCfg, SimulationCfg
 
-from generation.grippers import GRIPPERS, OMNIPICKER
+from generation.grippers import GRIPPERS, OMNIPICKER, OP3
 from generation.hammer_generate import SCENE, hammer_scene_spec
 from generation.hammer_geometry import HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY
 from generation.measurements import measured_value
@@ -91,17 +91,18 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
             secondary=ContactMatch(mode="subtree", pattern="hammer_Object"),
             fields=("found", "force"), reduce="none", num_slots=128),)
     sensors = (
-        # 指面与锤柄接触：抓持判定。
+        # 指面与锤柄接触：抓持判定。OP3 纳入双侧内闭环连杆（loop_collision）以支持贴掌深腔包夹。
         ContactSensorCfg(name="handle_contact",
-            primary=ContactMatch(mode="geom", pattern=resets.FINGER_GEOMS),
+            primary=ContactMatch(mode="geom",
+                pattern=resets.OP3_HANDLE_GEOMS if gripper == OP3 else resets.FINGER_GEOMS),
             secondary=ContactMatch(mode="body", pattern=HANDLE_COLLISION_BODY),
             fields=("found", "force"), reduce="maxforce", num_slots=2),
         *palm,
-        # 锤柄在基座前端支撑面的有效顶靠。
+        # 锤柄在基座前端支撑面的有效顶靠（左右外壳对称覆盖，总槽数保持 128）。
         ContactSensorCfg(name="handle_seat_contact",
-            primary=ContactMatch(mode="geom", pattern="gripper_base_collision_part1"),
+            primary=ContactMatch(mode="geom", pattern=("gripper_base_collision_part1", "gripper_base_collision_part2")),
             secondary=ContactMatch(mode="body", pattern=HANDLE_COLLISION_BODY),
-            fields=("found", "force", "pos", "normal"), reduce="none", num_slots=128),
+            fields=("found", "force", "pos", "normal"), reduce="none", num_slots=64),
         # 锤头与端盖合力：有效敲击评分。
         ContactSensorCfg(name="head_contact",
             primary=ContactMatch(mode="body", pattern=HEAD_COLLISION_BODY),

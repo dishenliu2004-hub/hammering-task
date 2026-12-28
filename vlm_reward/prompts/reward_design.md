@@ -29,4 +29,6 @@
 
 - 以用户的 `description` 为目标，鼓励你跳出固定模板进行自由探索。
 - 自主分析哪些可观测的几何或力学变化真正决定动态持锤与三次敲击效果，既可从 `signals` 中自由选取信号，也可基于 `primitives`、`events` 与 `reduces` 自定义可观测量 `observables`，再设计自定义算子 `operators`、中间指标 `metrics` 和总回报 `reward`。
+- **深度与对中解耦**：`narrow`/`wide` 站点（`contact_tip`）位于指垫外缘 `distal/tip` 交界，切勿以其径向误差归零作为抓取目标；建议用 `center_offset_y` 约束双指对称对中，用 `palm_gap`、`palm_force`、`seat_closure`/`seat_lift`、`slot_depth_score`、`deep_force`/`tip_force` 或分槽接触力原语连续引导夹爪尽量深抓并贴靠掌面底座，同时显著拉开深腔/近端与指尖浅捏（`tip`）的得分差距。
+- **保留成功后的抓取深度梯度**：不要将深度与接触槽质量项全部乘在 `(1 - task_success)` 等未完成门控中，以免策略满足三击命中后停留在指尖浅抓的次优解。
 - 输出 `grasp_guidance`、`mapping_prior`、完整奖励程序及简短中文 `rationale`（说明你的抓取决策、核心物理假设与奖励探索思路）。
