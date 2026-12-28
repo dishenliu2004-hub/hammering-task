@@ -8,7 +8,8 @@ from tensordict import TensorDict
 from mjlab.managers.event_manager import RecomputeLevel, requires_model_fields
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_conjugate, quat_mul
 
-from .grippers import GRIPPERS, OMNIPICKER, PREGRASP_DISTANCE
+from .grasp_hammer import op3_steady_qpos_table
+from .grippers import GRIPPERS, OMNIPICKER, OP3, PREGRASP_DISTANCE
 
 STATE_FIELDS = ("qpos", "qvel", "act", "ctrl", "mocap_pos", "mocap_quat", "eq_active",
                 "qfrc_applied", "xfrc_applied", "qacc_warmstart")
@@ -47,6 +48,11 @@ def initialize_task(env):
         task.spring_joint_ids = torch.tensor([model.joint(f"gripper_hand_{side}2_joint").id
                                               for side in ("narrow", "wide")], device=env.device)
         task.nominal_stiffness = torch.as_tensor(model.jnt_stiffness.copy(), dtype=torch.float32, device=env.device)
+    else:
+        actuator = model.actuator("gripper_gripper_actuator").id
+        task.actuator_id = actuator
+        task.actuator_actadr = int(model.actuator_actadr[actuator])
+        task.op3_qpos_table = torch.as_tensor(op3_steady_qpos_table(), dtype=torch.float32, device=env.device)
     joints = [model.joint(f"gripper_{name}") for name in GRIPPERS[env.cfg.gripper].joints]
     task.finger_qadr = torch.tensor([int(j.qposadr[0]) for j in joints], device=env.device)
     task.finger_vadr = torch.tensor([int(j.dofadr[0]) for j in joints], device=env.device)
@@ -94,6 +100,15 @@ def public_observation(seed_pos, seed_quat, widths, open_ctrl, *, finger_pos, fi
         target_pos, target_quat), dim=-1)
 
 
+def _op3_finger_qpos(task, open_ctrl):
+    table = task.op3_qpos_table
+    scaled = open_ctrl * (len(table) - 1)
+    lower = scaled.long()
+    upper = (lower + 1).clamp_max(len(table) - 1)
+    weight = (scaled - lower).unsqueeze(-1)
+    return table[lower] + weight * (table[upper] - table[lower])
+
+
 def candidate_observations(env, env_ids, candidate):
     """env_ids 可重复，用同一决策前场景批量计算不同候选，不绑定状态。"""
     task = env.hammer
@@ -103,10 +118,14 @@ def candidate_observations(env, env_ids, candidate):
     object_pos, object_quat = bank["hammer_pos"][scene], bank["hammer_quat"][scene]
     seed_pos = object_pos + quat_apply(object_quat, bank["local_pos"][candidate])
     seed_quat = quat_mul(object_quat, bank["local_quat"][candidate])
+    if env.cfg.gripper == OP3:
+        finger_pos = _op3_finger_qpos(task, bank["open_ctrl"][candidate])
+        finger_vel = torch.zeros_like(finger_pos)
+    else:
+        finger_pos = bank["qpos"][scene[:, None], task.finger_qadr]
+        finger_vel = bank["qvel"][scene[:, None], task.finger_vadr]
     return _initial_observations(env, env_ids, candidate, seed_pos, seed_quat,
-        object_pos, object_quat,
-        bank["qpos"][scene[:, None], task.finger_qadr],
-        bank["qvel"][scene[:, None], task.finger_vadr])
+        object_pos, object_quat, finger_pos, finger_vel)
 
 
 def _initial_observations(env, env_ids, candidate, seed_pos, seed_quat,
@@ -154,10 +173,17 @@ def bind_candidates(env, env_ids, candidate, *, place_gripper=True):
         data.qpos[env_ids, qadr:qadr + 3] = pregrasp
         data.qpos[env_ids, qadr + 3:qadr + 7] = seed_quat
         data.qvel[env_ids, vadr:vadr + 6] = 0
-        # 保留缓存的开爪手指构型；候选开度由固定预抓段调整。
-        scene = task.scene_id[env_ids]
-        data.qpos[env_ids[:, None], task.finger_qadr] = task.bank["qpos"][scene[:, None], task.finger_qadr]
-        data.qvel[env_ids[:, None], task.finger_vadr] = task.bank["qvel"][scene[:, None], task.finger_vadr]
+        if env.cfg.gripper == OP3:
+            open_ctrl = initial[:, 8]
+            data.qpos[env_ids[:, None], task.finger_qadr] = _op3_finger_qpos(task, open_ctrl)
+            data.qvel[env_ids[:, None], task.finger_vadr] = 0
+            data.act[env_ids, task.actuator_actadr] = open_ctrl
+            data.ctrl[env_ids, task.actuator_id] = open_ctrl
+        else:
+            # 保留缓存的开爪手指构型；候选开度由固定预抓段调整。
+            scene = task.scene_id[env_ids]
+            data.qpos[env_ids[:, None], task.finger_qadr] = task.bank["qpos"][scene[:, None], task.finger_qadr]
+            data.qvel[env_ids[:, None], task.finger_vadr] = task.bank["qvel"][scene[:, None], task.finger_vadr]
     return obs
 
 

@@ -4,8 +4,8 @@
 本轮测试**不使用任何外部 VLM API**（不使用 `qwen4-max` 或 `vlm_reward/configs/` 下任何配置文件对应的远端接口），而是由你（Codex，在 `6.3 astra high` 模式下）直接作为 VLM API 的本地替代品完成全部推理。
 
 固定输入数据路径：
-- **先验知识库**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/prior_dataset/v1/prior_knowledge.jsonl`
-- **离线测试集源缓存**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/op3/test_v1_300_light_op3.npz`（按原始顺序评测 hammer-1、hammer-2、hammer-3 的全部 `eval` 放置场景，共 300 个）
+- **先验知识库**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/prior_dataset/omnipicker3/v1/prior_knowledge.jsonl`
+- **离线测试集源缓存**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/op3/test_v1_45_light_op3.npz`（按原始顺序评测 hammer-1、hammer-2、hammer-3 的全部 `eval` 放置场景，共 300 个）
 - **放置网络权重**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/regrasp/placement.pt`（按 OmniPicker-3 夹爪特征训练）
 - **测试夹爪**：OmniPicker-3（`--gripper omnipicker-3`；仿真场景 `assets/scenes/scene2.xml`，夹爪结构图 `data/gripper_picture/omnipicker3.png`，夹爪特性提示词 `vlm_reward/prompts/omnipicker-3_characteristics.md`）
 - **重拍运行依赖**：`weight/local_runtime`（AnyGrasp SDK 与授权）及 `weight/pretrained_weights/anygrasp/checkpoint_detection.tar`
@@ -76,11 +76,11 @@ export CODEX_VLM_SOCKET="codex_regrasp_$(date +%Y%m%d_%H%M%S)_$$"
 vlm_test_dir="weight/hammer_rl/vlm_grasp_test/regrasp_$(date +%Y%m%d_%H%M%S)"
 vlm_test_bank="$vlm_test_dir/test_v1_300_light_op3.npz"
 mkdir -p "$vlm_test_dir"
-cp weight/hammer_rl/op3/test_v1_300_light_op3.npz "$vlm_test_bank"
+cp weight/hammer_rl/op3/test_v1_45_light_op3.npz "$vlm_test_bank"
 
 python -u -m regrasp.evaluate \
   --data-file "$vlm_test_bank" --split eval --episodes 0 --gripper omnipicker-3 \
-  --knowledge /home/ubuntu20/CodeMujoco/hammering-task/weight/prior_dataset/v1/prior_knowledge.jsonl \
+  --knowledge /home/ubuntu20/CodeMujoco/hammering-task/weight/prior_dataset/omnipicker3/v1/prior_knowledge.jsonl \
   --checkpoint weight/regrasp/placement.pt --max-adjustments 2 \
   --device cuda:0 --seed 42 --output "$vlm_test_dir/placement.csv"
 ```

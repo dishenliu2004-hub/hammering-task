@@ -8,10 +8,12 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
+from scipy.spatial.transform import Rotation
 import yaml
 
 from vlm_reward.api_client import design
-from vlm_reward.rgbd_context import image_input, rgbd_inputs
+from vlm_reward.rgbd_context import (depth_pointcloud, grasp_pointcloud_summary, image_input,
+                                     rgbd_inputs_from_depth, scene_pointcloud_summary)
 
 from .features import extract_features, placement_statistics, statistics
 from .retrieve import prior_content, read_priors
@@ -20,10 +22,29 @@ from .schema import OBSERVED_PATTERNS, PRIOR_SCHEMA_VERSION, extraction_schema
 ROOT = Path(__file__).resolve().parent
 
 
+def _episode_pointcloud(episode, depth, scene):
+    xyz, normals = depth_pointcloud(depth, scene["intrinsics"], scene["camera_pos"], scene["camera_quat"])
+    grasp = episode["grasp"]
+    raw = grasp["anygrasp"]
+    seed_rot = np.asarray(raw["rotations"], dtype=float)
+    seed_center = np.asarray(raw["translations"], dtype=float) + (raw["depths"] + raw["extra_depth_m"]) * seed_rot[:, 0]
+    seed_mount = Rotation.from_quat(grasp["seed_quat"])
+    final_mount = Rotation.from_quat(grasp["final_quat"])
+    actor_center = np.asarray(grasp["final_pos"], dtype=float) + final_mount.apply(
+        seed_mount.inv().apply(seed_center - grasp["seed_pos"]))
+    mount_mat = final_mount.as_matrix()
+    actor_rot = np.column_stack((mount_mat[:, 2], mount_mat[:, 1], -mount_mat[:, 0]))
+    return dict(
+        scene=scene_pointcloud_summary(xyz, normals, [seed_center]),
+        top=grasp_pointcloud_summary(xyz, normals, seed_center, seed_rot, raw["widths"]),
+        actor=grasp_pointcloud_summary(xyz, normals, actor_center, actor_rot, raw["widths"]),
+    )
+
+
 def build_scene_montages(episodes, directory, config):
     rows, columns = config["montage_rows"], config["montage_columns"]
     per_image = rows * columns
-    images, evidence = [], []
+    images, evidence, pointclouds = [], [], []
     output = directory / "scene_montages"
     output.mkdir(parents=True, exist_ok=True)
     for first in range(0, len(episodes), per_image):
@@ -34,8 +55,10 @@ def build_scene_montages(episodes, directory, config):
             context_path = directory / item["path"]
             scene = json.loads(context_path.read_text())
             depth = np.load(context_path.parent / scene["depth"])
+            pointclouds.append(_episode_pointcloud(episode, depth, scene))
             measured = depth[depth > 0]
-            metadata, rgbd = rgbd_inputs(scene, context_path.parent, (float(measured.min()), float(measured.max())))
+            depth_range = (float(measured.min()), float(measured.max()))
+            metadata, rgbd = rgbd_inputs_from_depth(scene, context_path.parent, depth_range, depth)
             x, y = (index % columns) * 512, (index // columns) * 232
             draw.text((x + 4, y + 3), f"scene_id={episode['scene']['scene_id']} | RGB / depth (m)", fill="black")
             for panel, encoded in enumerate(rgbd):
@@ -47,7 +70,7 @@ def build_scene_montages(episodes, directory, config):
                                  row=index // columns, column=index % columns, depth_visualization=scale))
         montage.save(output / f"montage_{len(images):02d}.png")
         images.append(image_input(montage))
-    return images, evidence
+    return images, evidence, pointclouds
 
 
 def _round_numbers(value):
@@ -146,10 +169,10 @@ def _compact_statistics(statistics_result):
     return packed
 
 
-def _extraction_context(episodes, statistics_result, historical_priors, image_evidence, expected_scene_count):
+def _extraction_context(episodes, pointclouds, statistics_result, historical_priors, image_evidence, expected_scene_count):
     """仅精简请求副本；实例名称、模型映射和路径保留在本地。"""
     profiles, records = {}, []
-    for episode in episodes:
+    for episode, pc in zip(episodes, pointclouds):
         tool, scene, grasp = episode["tool"], episode["scene"], episode["grasp"]
         profile_key = tool["profile_id"]
         if profile_key not in profiles:
@@ -170,13 +193,16 @@ def _extraction_context(episodes, statistics_result, historical_priors, image_ev
                 "graspable_segment_start", "graspable_segment_end")}),
             tool_pose_in_support_frame=scene["tool_pose_in_support_frame"],
             support_geometry=scene["support_geometry"],
+            pointcloud=pc["scene"],
             planned_top_candidate=dict(
+                **pc["top"],
                 score=candidate["scores"], depth_m=candidate["depths"], width_m=candidate["widths"],
                 center_tool_m=grasp["planned_seed_grasp_center_tool_m"],
                 mount_pose_tool=grasp["seed_pose_tool"],
                 pregrasp_pose_tool=grasp["seed_pregrasp_pose_tool"],
                 approach_axis_tool=grasp["seed_approach_axis_tool"], closing_axis_tool=grasp["seed_closing_axis_tool"]),
             planned_actor_grasp=dict(
+                **pc["actor"],
                 center_tool_m=grasp["planned_grasp_center_tool_m"],
                 mount_pose_tool=grasp["final_pose_tool"], pregrasp_pose_tool=grasp["pregrasp_pose_tool"]),
             features=episode["features"], outcome=episode["outcome"],
@@ -192,6 +218,7 @@ def _extraction_context(episodes, statistics_result, historical_priors, image_ev
         pending_review_priors=[prior for prior in historical_priors if prior["status"] == "pending_review"],
         image_evidence=image_evidence,
         measurement_semantics=dict(
+            pointcloud="pointcloud 与 pc_* 为仅由初始深度图与相机标定反投影得到的纯观测 3D 几何摘要（不含仿真真值），用于刻画夹持区可见点数/跨度/对中、双指进给与基座扫掠障碍点数以及前方/两侧/下方净空（m）。",
             planning="候选中心、安装位姿、预抓位姿及方向均为规划信息，不是实测接触。",
             shaping_scores=["wrap", "stability", "force", "orientation", "distance"],
             force="strike_force_n、mean_force、peak_force 为 N；strike_impulse 和 impact_impulse 为 N·s。",
@@ -265,13 +292,13 @@ def extract(input_dir, config_file):
 
     config = yaml.safe_load(config_file.read_text())
     episodes = read_episodes(input_dir / "episodes.jsonl")
-    for episode in episodes:
-        episode["features"] = extract_features(episode, episode["tool"]["profile"])
+    images, image_evidence, pointclouds = build_scene_montages(episodes, input_dir, config)
+    for episode, pc in zip(episodes, pointclouds):
+        episode["features"] = {**extract_features(episode, episode["tool"]["profile"]), **pc["actor"]}
     statistics_result = statistics(episodes)
     prior_file = input_dir / "prior_knowledge.jsonl"
     historical_priors = _read_knowledge(prior_file)
-    images, image_evidence = build_scene_montages(episodes, input_dir, config)
-    context = _extraction_context(episodes, statistics_result, historical_priors, image_evidence,
+    context = _extraction_context(episodes, pointclouds, statistics_result, historical_priors, image_evidence,
                                   config["expected_scene_count"])
     prompt = (ROOT / config["prompt"]).read_text() + "\n\n" + (ROOT / config["reconcile_prompt"]).read_text()
     scene_ids = [episode["scene"]["scene_id"] for episode in episodes]

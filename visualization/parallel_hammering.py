@@ -19,6 +19,7 @@ from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.viewer.native import NativeMujocoViewer
 
+from generation.grippers import OMNIPICKER
 from hammer_rl.env_cfg import make_env_cfg
 from hammer_rl.inference import load_models
 
@@ -31,7 +32,8 @@ class ParallelHammeringViewer(NativeMujocoViewer):
         self.increase_speed()
         self.increase_speed()
         model = env.unwrapped.sim.mj_model
-        model.tex("gripper_skybox").data[:] = 255
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_TEXTURE, "gripper_skybox") >= 0:
+            model.tex("gripper_skybox").data[:] = 255
         model.vis.headlight.ambient[:] = 0.5
         model.vis.headlight.diffuse[:] = 0.8
         columns = math.ceil(math.sqrt(env.num_envs))
@@ -85,6 +87,7 @@ def main():
 
     saved = json.loads((args.checkpoint.parent / "run_config.json").read_text())
     cfg = make_env_cfg(saved["hammer_head_extra_mass"],
+        gripper=saved.get("gripper", OMNIPICKER),
         data_file=args.data_file or saved["data_file"],
         num_envs=args.num_envs, split=args.split, seed=args.seed, training=False)
     cfg.randomize_physics = False

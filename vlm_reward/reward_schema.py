@@ -1,6 +1,8 @@
 """VLM 自定义数学程序及仿生抓持引导的 Structured Outputs 契约。"""
 
-PROGRAM_VERSION = "3.0"
+from .observables import EVENTS, MAX_OBSERVABLES, REDUCES
+
+PROGRAM_VERSION = "3.1"
 
 
 def _definitions(**fields):
@@ -21,11 +23,21 @@ def _prior_schema():
     }
 
 
+def _observables_schema():
+    string = {"type": "string"}
+    events = {"type": "string", "enum": list(EVENTS)}
+    schema = _definitions(name=string, expression=string, window_start=events, window_end=events,
+                          reduce={"type": "string", "enum": list(REDUCES)}, default={"type": "number"})
+    schema["maxItems"] = MAX_OBSERVABLES
+    return schema
+
+
 def _recipe_schema(**fields):
     string = {"type": "string"}
     properties = {
         **fields,
         "mapping_prior": _prior_schema(),
+        "observables": _observables_schema(),
         "operators": _definitions(name=string, parameters={"type": "array", "items": string}, expression=string),
         "metrics": _definitions(name=string, expression=string),
         "reward": string,

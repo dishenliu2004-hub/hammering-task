@@ -14,7 +14,8 @@ from mapping.export_mapping import build_mapping_inputs
 from visualization.keypoint_preview import contactpose_images
 
 from .api_client import design
-from .program import MATH, RewardProgram
+from .observables import observable_context
+from .program import MATH, check_recipe
 from .reward_schema import PROGRAM_VERSION, design_schema
 from .signals import SIGNALS
 from .rgbd_context import image_input, reward_reference_inputs
@@ -24,9 +25,7 @@ AUXILIARY_KEYS = ("coordinates", "handle_size_m", "task_context", "gripper")
 
 
 def _validate_design(result):
-    if result["mapping_prior"]["u_sigma_RL"] <= 0:
-        raise ValueError("u_sigma_RL 必须为正数")
-    RewardProgram(result, "cpu")
+    check_recipe(result)
 
 
 def main():
@@ -56,7 +55,7 @@ def main():
                      else "gripper_picture/omnipicker.png")
     reference_counts, images = reward_reference_inputs(args.hand_image, contact_images, gripper_image=gripper_image)
     context = {"task_id": "hammer", "description": args.description, "signals": SIGNALS,
-               "math_functions": sorted(MATH), "auxiliary_info": auxiliary_info,
+               **observable_context(), "math_functions": sorted(MATH), "auxiliary_info": auxiliary_info,
                "reference_image_counts": reference_counts}
     gripper_prompt = ("prompts/omnipicker-3_characteristics.md" if args.gripper == OP3
                       else "prompts/gripper_characteristics.md")

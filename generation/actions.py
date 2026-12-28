@@ -228,7 +228,7 @@ class GraspResidualAction(ActionTerm):
     def reset(self, env_ids):
         self._raw_action[env_ids] = 0
         if self.vlm_signals is not None:
-            self.vlm_signals.snapshots[env_ids] = 0
+            self.vlm_signals.reset(env_ids)
         for value in self.values.values():
             value[env_ids] = 0
         self.values["mean_force"][env_ids] = torch.nan

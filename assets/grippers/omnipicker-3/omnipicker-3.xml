@@ -2,7 +2,7 @@
   <!-- OP3 P0, AgibotTech 6a1bde0. URDF joint coordinates in m and rad, with the open pose as qpos0. -->
   <compiler angle="radian" meshdir="meshes"/>
   <!-- Use the same contact settings in the parent scene when attaching base_link. -->
-  <option timestep="0.001" integrator="implicitfast" cone="elliptic">
+  <option timestep="0.002" integrator="implicitfast" cone="elliptic">
     <flag multiccd="disable"/>
   </option>
   <visual>
@@ -194,7 +194,7 @@
     <!-- Simulation tuning: 0 opens, 1 closes. Target stroke = 0.020 * (1 - filtered control), in metres. -->
     <general name="gripper_actuator" joint="joint1" ctrlrange="0 1"
              dyntype="filterexact" dynprm="0.09" biastype="affine"
-             gainprm="-2400" biasprm="2400 -120000 -1200" forcerange="-450 450"/>
+             gainprm="-2400" biasprm="2400 -120000 -1200" forcerange="-330 330"/>
   </actuator>
 
   <keyframe>

@@ -28,7 +28,7 @@ from .collect import FEATURE_PROMPT, FEATURE_SCHEMA, GRIPPER_IMAGE, OP3_PROFILE,
 from .placement import approach_path, drive, geometry, move, observe, targets, transform, vlm_grip
 from .ranker import extract_contact_cloud, load, pack_tool_features, predict
 
-PLACEMENT_PROMPT = """根据可见支撑、柄部两侧和下方空间、夹爪进给方向、闭合包络及抬升条件，
+PLACEMENT_PROMPT = """根据深度图、scene_pointcloud 与候选中的 pc_* 纯观测点云净空摘要，结合可见支撑、柄部两侧和下方空间、夹爪进给方向、闭合包络及抬升条件，
 判断当前摆放能否支持抓取后连续敲击三次并保持。逐条匹配 retrieved_priors 的 applicability 与 limitations，
 优先参考 scene_suitability、closure_orientation、palm_support、lift_clearance。
 区分摆放整体与最高分候选。最高分候选受阻时，先寻找其他可用握区。对看不见的间隙保留不确定性。
@@ -115,6 +115,7 @@ def scenes(args):
     if args.scene_id is not None:
         roots = roots[roots == args.scene_id]
     roots = roots[:args.episodes or None].tolist()
+    print(f"[regrasp] data_file={args.data_file} split={args.split} selected_scenes={len(roots)}", flush=True)
     if not roots:
         raise SystemExit("没有可评测的场景")
     args.output.parent.mkdir(parents=True, exist_ok=True)

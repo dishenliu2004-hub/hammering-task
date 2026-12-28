@@ -10,6 +10,7 @@ import torch
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl import RslRlVecEnvWrapper
 
+from generation.grippers import OMNIPICKER
 from hammer_rl.env_cfg import make_env_cfg
 from hammer_rl.inference import load_models
 from visualization.parallel_hammering import ParallelHammeringViewer
@@ -29,7 +30,7 @@ class ComparisonHammeringViewer(ParallelHammeringViewer):
 
     def _prepare_round(self):
         task = self.env.unwrapped.hammer
-        scenes = (task.bank["split"] == (self.env.cfg.split == "eval")).nonzero().flatten()
+        scenes = (task.sampling_weights > 0).nonzero().flatten()
         scene = scenes[torch.randperm(len(scenes), device=self.env.device)[:self.env.num_envs]]
         task.selection = (scene, task.best_candidate[scene])
         observations, _ = self.env.reset()
@@ -83,6 +84,7 @@ def main():
     saved = json.loads((args.checkpoint.parent / "run_config.json").read_text())
     data_file = args.data_file or saved["data_file"]
     cfg = make_env_cfg(saved["hammer_head_extra_mass"], data_file=data_file,
+        gripper=saved.get("gripper", OMNIPICKER),
         num_envs=6, split=args.split, seed=None, training=False)
     cfg.randomize_physics = False
     cfg.events.pop("physics", None)

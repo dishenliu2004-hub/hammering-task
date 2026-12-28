@@ -20,7 +20,8 @@ from vlm_prior_dataset.features import NORMALIZED_GEOMETRY, extract_features, po
 from vlm_prior_dataset.retrieve import retrieve_priors
 from vlm_prior_dataset.schema import NUMBER, VECTOR, array_schema, object_schema
 from vlm_reward.api_client import design
-from vlm_reward.rgbd_context import hand_image_inputs, rgbd_inputs
+from vlm_reward.rgbd_context import (DEPTH_RANGE_M, depth_pointcloud, grasp_pointcloud_summary,
+                                     hand_image_inputs, rgbd_inputs, scene_pointcloud_summary)
 
 ROOT = Path(__file__).resolve().parents[1]
 RETRIEVE_PRIORS_PROMPT = (ROOT / "vlm_prior_dataset/prompts/retrieve_priors.md").read_text(encoding="utf-8").strip()
@@ -59,9 +60,15 @@ candidate_id 使用该列中的全局编号，不是 rows 行号；输入浮点�
 像素 (u,v) 的米制深度 z 对应 p_camera=[(u-cx)*z/fx,(v-cy)*z/fy,z]，
 p_world=R_camera*p_camera+camera_pos；R_camera 来自 wxyz 顺序的 camera_quat，
 已经是光学相机到世界的旋转，不再翻转坐标轴。
+scene_pointcloud 与候选中的 pc_* 字段均由初始深度图与相机标定直接反投影得到（纯观测点云几何摘要，单位米）：
+scene_pointcloud 给出候选邻域 0.30 m 内可见点云的世界系包围盒、Z 分位数、水平支撑面高度分位数及竖直面包围盒与朝向相机法向；
+各候选 pc_nearest_dist_m 为规划中心到最近可见点云距离，pc_jaw_pts/pc_jaw_span_m/pc_jaw_center_offset_m 为夹持区内可见点数、沿闭合轴跨度与对中偏移（无点为 null），
+pc_finger_rail_pts/pc_palm_sweep_pts 为双指预抓进给轨道与基座扫掠区内的可见障碍点数，pc_beyond_clearance_m 为指尖前方沿接近轴净空（上限 0.10），pc_side_clearance_m 为 [-闭合, +闭合] 两侧指背净空（上限 0.08），pc_height_above_support_m 为规划中心高于正下方可见水平面的垂直净高。
 输入与输出的 AnyGrasp translations、rotations 均沿用同一个世界坐标系。
 translations 是 AnyGrasp 原始平移参考点（非抓取中心）；rotations 是按行排列的 3x3 右手正交旋转矩阵（det=1），
-列 0 是接近方向，列 1 是开口闭合方向，列 2 是两者的叉积（第 i 行为各列第 i 分量）。
+列 0 是接近方向 a，列 1 是开口闭合方向 b。先确认 a、b 正交且均为单位向量，
+再按右手顺序计算 c = a × b = [ay*bz-az*by, az*bx-ax*bz, ax*by-ay*bx]。
+按行输出 [[ax,bx,cx],[ay,by,cy],[az,bz,cz]]，核对 det(R) 约为 +1。颠倒叉积顺序会产生左手系。
 候选 mount_pose_world 是世界坐标下的夹爪基座目标位姿，局部 +Z 为接近轴，位姿四元数采用 xyzw。
 最终输出将直接执行。
 mount_pose_tool、planned_grasp_center_tool_m、approach_axis_tool、closing_axis_tool
@@ -97,7 +104,9 @@ def scene_context(bank, scene_id, model, profile, gripper, depth_offset=0.0):
                      dict(size_m=model.geom(name).size.tolist(),
                           pose_support=pose(model.geom(name).pos, _rotation(model.geom(name).quat)))
                      for name in profile["support_frame"]["model_geoms"]]))
-    candidates = []
+    xyz, normals = depth_pointcloud(bank["depth"][scene_id, 0], bank["intrinsics"][scene_id],
+                                    bank["camera_pos"][scene_id], bank["camera_quat"][scene_id])
+    candidates, centers = [], []
     start, end = bank["offsets"][scene_id:scene_id + 2]
     for candidate_id in range(start, end):
         raw = {key: bank[key][candidate_id].tolist()
@@ -109,6 +118,7 @@ def scene_context(bank, scene_id, model, profile, gripper, depth_offset=0.0):
         center = (bank["translations"][candidate_id]
                   + (bank["depths"][candidate_id] + profile["gripper_profile"]["candidate_extra_depth_m"])
                   * bank["rotations"][candidate_id, :, 0])
+        centers.append(center)
         grasp = dict(planned_grasp_center_tool_m=tool_rotation.inv().apply(center - tool_position).tolist(),
                      approach_axis_tool=tool_rotation.inv().apply(mount_rotation.apply([0, 0, 1])).tolist(),
                      closing_axis_tool=tool_rotation.inv().apply(mount_rotation.apply(gripper["closing_axis"])).tolist(),
@@ -118,10 +128,13 @@ def scene_context(bank, scene_id, model, profile, gripper, depth_offset=0.0):
                                **raw, mount_pose_world=mount_world,
                                mount_pose_tool=relative_pose(tool_world, mount_world),
                                gripper_open_ctrl=float(bank["open_ctrl"][candidate_id]),
+                               **grasp_pointcloud_summary(xyz, normals, center, bank["rotations"][candidate_id],
+                                                          raw["widths"]),
                                **grasp, **{key: features[key] for key in (
                                    "grasp_region_s", "grasp_region_s_unclipped", "grasp_to_functional_end_distance")}))
     geometry.update({key: features[key] for key in NORMALIZED_GEOMETRY})
     return dict(task_family=profile["task_family"], tool=tool, scene=scene,
+                scene_pointcloud=scene_pointcloud_summary(xyz, normals, centers),
                 gripper_profile=profile["gripper_profile"]["id"],
                 candidate_extra_depth_m=profile["gripper_profile"]["candidate_extra_depth_m"],
                 pose_quaternion_order="xyzw", anygrasp_candidates=candidates)
@@ -142,7 +155,7 @@ def prepare_scene(bank, scene_id, model, profile, gripper, data_file, scene_file
     visual.update(**{key: bank[key][scene_id].tolist() for key in
                      ("camera_pos", "camera_quat", "intrinsics")})
     visual["camera_quaternion_order"] = "wxyz"
-    visual, images = rgbd_inputs(visual, scene_file.parent, (0.1, 2.0))
+    visual, images = rgbd_inputs(visual, scene_file.parent, DEPTH_RANGE_M)
     return scene_context(bank, scene_id, model, profile, gripper, depth_offset), visual, images[1:]
 
 
@@ -154,13 +167,25 @@ def grasp_request(context, visual, priors, gripper_info, gripper_image_count=1):
         "camera_quaternion_order", "camera_frame", "depth_unit", "depth_invalid", "depth_visualization")}
     request = _round_numbers(dict(anygrasp_candidates=dict(
         fields=fields, rows=[[item[key] for key in fields] for item in candidates]),
-        depth_camera=depth_camera, retrieved_priors=priors,
+        depth_camera=depth_camera, scene_pointcloud=context["scene_pointcloud"], retrieved_priors=priors,
         candidate_extra_depth_m=context["candidate_extra_depth_m"],
         auxiliary_info=dict(gripper=gripper_info),
         reference_image_counts=dict(depth=1, gripper=gripper_image_count)))
     schema = object_schema(candidate_id=dict(type="integer", enum=[item["candidate_id"] for item in candidates]),
                            translations=VECTOR, rotations=array_schema(VECTOR, 3), widths=NUMBER, depths=NUMBER)
     return request, schema
+
+
+def validate_grasp_rotation(result):
+    """在执行转换前检查世界系旋转，保留 VLM 原始数值。"""
+    rotation = np.asarray(result["rotations"], dtype=float)
+    if rotation.shape != (3, 3) or not np.isfinite(rotation).all():
+        raise ValueError("rotations 必须是有限的 3×3 数值矩阵")
+    # 各分量四舍五入到四位小数时，允许微小的单位长度和正交误差。
+    if not np.allclose(rotation.T @ rotation, np.eye(3), atol=5e-4, rtol=0):
+        raise ValueError("rotations 的三列必须是相互正交的单位向量")
+    if np.linalg.det(rotation) <= 0:
+        raise ValueError("rotations 为左手系。列 2 必须为列 0（接近）× 列 1（闭合），按行输出矩阵")
 
 
 def grasp_decision(scene_id, result, extra_depth, *, gripper=OMNIPICKER):
@@ -222,7 +247,8 @@ def generate_grasps(data_file, scenes, models, knowledge, config_file, *, grippe
             priors = retrieve_priors(knowledge)["retrieved_priors"]
             request, schema = grasp_request(context, visual, priors, gripper_info, len(gripper_images))
             future = pool.submit(design, config, prompt, request, images + gripper_images,
-                                 schema=schema, name="grasp_selection", request_retries=2)
+                                 schema=schema, name="grasp_selection", request_retries=2,
+                                 validate_submission=validate_grasp_rotation)
             pending[future] = scene_id
             if len(pending) == concurrency:
                 failure = collect(next(as_completed(pending)))

@@ -4,7 +4,7 @@
     采用 Apache 许可证，2.0 版。
 -->
 <mujoco model="hammering_scene_2">
-    <option timestep="0.001" integrator="implicitfast" cone="elliptic">
+    <option timestep="0.002" integrator="implicitfast" cone="elliptic">
         <flag multiccd="disable" />
     </option>
 

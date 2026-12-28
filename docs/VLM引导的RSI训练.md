@@ -40,7 +40,7 @@ env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
     -u ALL_PROXY -u all_proxy \
   python -m vlm_reward.reward_designer \
   --hand-image "$hand_image" --data-file "$bank" \
-  --description "敲击时保持三次有效命中，尽可能提高每一击的平均力" \
+  --description "敲击时保持三次有效命中，尽可能提高每一击的平均力。同时综合考虑抓取、搬运与敲击全过程中夹爪的空间朝向与姿态合理性，确保整体操作满足真实物理部署条件。此外结合人手抓取信息的引导，学习人类的仿生抓取特点" \
   --num-envs 3000 \
   --total-iterations 800 --max-iterations 50 \
   --output-dir "$run_dir"

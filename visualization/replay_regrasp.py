@@ -5,7 +5,7 @@ N 下一场景，P 上一场景，R 重放当前场景，空格暂停/继续。
 cd /home/ubuntu20/CodeMujoco/hammering-task
 conda activate hammer
 MUJOCO_GL=glfw python -m visualization.replay_regrasp \
-  --trace weight/hammer_rl/vlm_grasp_test/regrasp_20261223_160608/placement.trace.jsonl
+  --trace weight/hammer_rl/vlm_grasp_test/regrasp_20261226_115112/placement.trace.jsonl
 """
 
 import argparse
@@ -23,10 +23,12 @@ import numpy as np
 from mjlab.envs import ManagerBasedRlEnv
 
 from generation.actions import DT
+from generation.grasp_hammer import candidate_to_mount
+from generation.grippers import add_gripper_argument
 from generation.observations import sync_data
 from hammer_rl.env_cfg import make_env_cfg
 from regrasp.evaluate import execute, install, single_scene
-from regrasp.placement import geometry, grasp_path, move, observe
+from regrasp.placement import geometry, move, observe, vlm_grip
 
 
 class _Interrupt(Exception):
@@ -46,7 +48,7 @@ def _overlay(viewer, run_name, index, total, record, hammer_id, round_id, step, 
     viewer.set_texts((
         mujoco.mjtFontScale.mjFONTSCALE_100.value,
         mujoco.mjtGridPos.mjGRID_TOPLEFT.value,
-        "Regrasp replay\nScene\nRound\nAssessment\nAction\nOutcome\nStatus\nControls",
+        "Regrasp replay\nScene\nRound\nAssessment\nTrace action\nTrace outcome\nStatus\nControls",
         f"{run_name}\n"
         f"root {record['root_scene_id']} | hammer-{hammer_id} ({index + 1}/{total})\n"
         f"{round_id + 1}/{len(record['rounds'])}\n"
@@ -62,9 +64,9 @@ def _overlay(viewer, run_name, index, total, record, hammer_id, round_id, step, 
 def _replay_move(env, arrays, step):
     g = geometry(env)
     cid = step["candidate_id"]
-    mount = dict(mount_pos=arrays["mount_pos"][cid], mount_quat=arrays["mount_quat"][cid],
-                 gripper_open_ctrl=float(arrays["open_ctrl"][cid]))
-    grip = dict(grasp_path(g, mount), candidate_id=cid)
+    # MOVE 未记录 VLM 的 execution_pose，按本轮参考候选重建抓姿。
+    mount = candidate_to_mount(arrays, cid, gripper=env.cfg.gripper)
+    grip = vlm_grip(g, dict(candidate_id=cid, execution_pose=mount))
     pair = dict(grip=grip, goal_id=step["goal_id"], rank=step["rule_rank"],
                 release=np.asarray(step["T_SO_release"]), rest=np.asarray(step["T_SO_rest"]))
     return move(env, g, pair, {})
@@ -79,6 +81,7 @@ def _replay_direct(env, step):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_gripper_argument(parser)
     parser.add_argument("--trace", type=Path, required=True, help="regrasp.evaluate 生成的 placement.trace.jsonl")
     parser.add_argument("--data-file", type=Path, help="离线场景缓存 .npz，默认读取 trace 同目录下的 .npz")
     parser.add_argument("--scene-id", type=int, help="只回放指定的 root_scene_id")
@@ -123,7 +126,7 @@ def main():
             for hammer_id, first_index in zip(model_ids.tolist(), first):
                 np.savez(snapshot, **single_scene(source, roots[first_index]))
                 cfg = make_env_cfg(float(source["hammer_head_extra_mass"]), data_file=snapshot,
-                                   hammer_model_id=hammer_id, num_envs=1, split="eval",
+                                   gripper=args.gripper, hammer_model_id=hammer_id, num_envs=1, split="eval",
                                    seed=args.seed, training=False)
                 cfg.randomize_physics = cfg.auto_reset = False
                 cfg.events.pop("physics")

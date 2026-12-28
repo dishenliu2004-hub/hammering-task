@@ -11,7 +11,7 @@ import uuid
 from openai import OpenAI
 
 
-def _local_response(address, prompt, context, images, schema, name=None):
+def _local_response(address, prompt, context, images, schema, name=None, validate_submission=None):
     """Serve one in-memory request over a private Linux abstract Unix socket."""
     import threading
     from jsonschema import ValidationError
@@ -44,8 +44,11 @@ def _local_response(address, prompt, context, images, schema, name=None):
                                 continue
                             output = stream.read().decode()
                             try:
-                                validator.validate(json.loads(output, parse_constant=lambda x: int(x)))
-                            except (ValueError, ValidationError) as exc:
+                                result = json.loads(output, parse_constant=lambda x: int(x))
+                                validator.validate(result)
+                                if validate_submission is not None:
+                                    validate_submission(result)
+                            except (ValueError, OverflowError, ValidationError) as exc:
                                 conn.sendall(str(exc).encode())
                                 continue
                             conn.sendall(b"accepted")
@@ -60,12 +63,15 @@ def _local_response(address, prompt, context, images, schema, name=None):
                     continue
 
 
-def design(config, prompt, context, images, *, schema, name, validate=None, request_retries=0):
+def design(config, prompt, context, images, *, schema, name, validate=None, request_retries=0,
+           validate_submission=None):
+    """本地提交校验失败时保留当前请求，交付后的 validate 失败时重新发起请求。"""
     address = os.environ.get("CODEX_VLM_SOCKET")
     with (nullcontext() if address else OpenAI(max_retries=request_retries)) as client:
         for attempt in range(1, 4):
             if address:
-                output_text, response_id = _local_response(address, prompt, context, images, schema, name)
+                output_text, response_id = _local_response(address, prompt, context, images, schema, name,
+                                                           validate_submission=validate_submission)
                 raw = dict(id=response_id, status="completed", output_text=output_text)
             else:
                 response = client.responses.create(
@@ -93,6 +99,8 @@ def design(config, prompt, context, images, *, schema, name, validate=None, requ
                 result = json.loads(output_text)
                 if not isinstance(result, dict):
                     raise ValueError("响应 JSON 必须是对象")
+                if not address and validate_submission is not None:
+                    validate_submission(result)
                 if validate is not None:
                     validate(result)
                 return result, response_id

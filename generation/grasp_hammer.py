@@ -16,7 +16,7 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
-from generation.grippers import GRIPPERS, OMNIPICKER, OP3, PREGRASP_DISTANCE, PREGRASP_DURATIONS
+from generation.grippers import GRIPPERS, OMNIPICKER, OP3, PREGRASP_DISTANCE
 
 ANYGRASP_PY = "/home/ubuntu20/anaconda3/envs/hammer/bin/python"
 
@@ -54,48 +54,47 @@ def _gripper_response():
 
 @cache
 def _op3_response():
-    """用场景中的浮动基座和焊接约束重放空载进给，消除重力方向对标定的偏置。"""
+    """OP3 的独立夹爪稳态标定。"""
     import mujoco
-    from generation.actions import DT, sampled_progress
 
     spec = GRIPPERS[OP3]
-    model = mujoco.MjModel.from_xml_path(str(spec.scene))
+    model = mujoco.MjModel.from_xml_path(str(spec.xml))
     model.opt.gravity[:] = 0
     model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_CONTACT
     data = mujoco.MjData(model)
-    home = model.key("gripper_home").id
-    mocap = int(model.body("gripper_mount").mocapid[0])
-    base = data.body("gripper_base_link")
-    dt = model.opt.timestep
-    hold, feed = PREGRASP_DURATIONS
-    progress = sampled_progress(np.arange(1, round(feed / dt) + 1), feed, round(DT / dt))
-    mujoco.mj_resetDataKeyframe(model, data, home)
-    mujoco.mj_forward(model, data)
-    path = data.mocap_pos[mocap] + PREGRASP_DISTANCE * progress[:, None] * base.xmat.reshape(3, 3)[:, 2]
+    home = model.key("home").id
+    actuator = model.actuator("gripper_actuator").id
+    joint_qadr = [int(model.joint(name).qposadr[0]) for name in spec.joints]
+    steps = round(2.0 / model.opt.timestep)
 
     @cache
     def response(control):
         mujoco.mj_resetDataKeyframe(model, data, home)
-        data.actuator("gripper_gripper_actuator").ctrl[0] = control
-        mujoco.mj_step(model, data, nstep=round(hold / dt))
-        for position in path:
-            data.mocap_pos[mocap] = position
-            mujoco.mj_step(model, data)
+        data.ctrl[actuator] = control
+        mujoco.mj_step(model, data, nstep=steps)
         mujoco.mj_forward(model, data)
-        # 指尖转换回夹爪基座坐标系，TCP 和开度取自同一物理帧。
-        tips = np.array([data.site(f"gripper_hand_{side}_contact_tip").xpos for side in ("narrow", "wide")])
-        tips = (tips - base.xpos) @ base.xmat.reshape(3, 3)
-        stroke = data.joint(f"gripper_{spec.driver}").qpos[0]
-        return tips[1, 1] - tips[0, 1], float(stroke), tips.mean(axis=0)
+        width = (data.site("hand_wide_contact_tip").xpos[1]
+                 - data.site("hand_narrow_contact_tip").xpos[1])
+        stroke = data.joint(spec.driver).qpos[0]
+        tcp_offset = (data.site("hand_narrow_contact_tip").xpos
+                      + data.site("hand_wide_contact_tip").xpos) / 2
+        return width, float(stroke), tcp_offset, data.qpos[joint_qadr].copy()
 
     return response
+
+
+@cache
+def op3_steady_qpos_table(steps=101):
+    """OP3 稳态控制量 [0, 1] 对应的标定手指关节构型表。"""
+    response = _op3_response()
+    return np.stack([response(control)[3] for control in np.linspace(0.0, 1.0, steps)])
 
 
 def _solve_opening(width, response):
     from scipy.optimize import brentq
 
     control = brentq(lambda value: response(value)[0] - width, 0.0, 1.0, xtol=1e-5)
-    _, position, tcp_offset = response(control)
+    _, position, tcp_offset = response(control)[:3]
     return position, control, tcp_offset.copy()
 
 
@@ -105,7 +104,7 @@ def grasp_width_to_joint_angle(width):
 
 
 def grasp_width_to_op3_stroke(width):
-    """OP3 从 home 到进给末帧的滑块位置（m）、开合指令及同帧 TCP。"""
+    """OP3 稳态滑块位置（m）、开合指令及 TCP。"""
     return _solve_opening(width, _op3_response())
 
 

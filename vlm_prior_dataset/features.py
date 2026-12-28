@@ -6,6 +6,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 from scipy.stats import spearmanr
 
+from vlm_reward.rgbd_context import PC_FEATURE_FIELDS
+
 
 def pose(position, rotation):
     return dict(position_m=np.asarray(position).tolist(), quaternion_xyzw=rotation.as_quat().tolist())
@@ -96,7 +98,7 @@ FEATURE_FIELDS = (*NORMALIZED_GEOMETRY, "grasp_region_s", "grasp_region_s_unclip
                   "grasp_to_functional_end_distance", "grasp_to_functional_end_distance_normalized",
                   "grasp_to_center_of_mass_distance_normalized", "tool_mass_kg", "tool_inertia",
                   "tool_position_support_normalized", "graspable_axis_support_angle_deg",
-                  "task_load_axis_support_angle_deg")
+                  "task_load_axis_support_angle_deg", *PC_FEATURE_FIELDS)
 
 
 def _summary(values, rng):

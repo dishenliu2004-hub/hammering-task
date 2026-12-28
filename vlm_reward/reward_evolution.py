@@ -15,7 +15,8 @@ from generation.measurements import mean_strike_force
 from vlm_prior_dataset.retrieve import retrieve_priors
 
 from .api_client import design
-from .program import MATH, RewardProgram
+from .observables import observable_context
+from .program import MATH, check_recipe
 from .reward_schema import PROGRAM_VERSION, reflection_schema
 from .rgbd_context import hand_image_inputs, image_input
 from .signals import SIGNALS
@@ -27,9 +28,7 @@ SUMMARY_METRICS = (*TASK_METRICS, "hit_count", "lift_height", "drop", "reward")
 
 def _validate_reflection(result):
     if result["update_reward"]:
-        if result["mapping_prior"]["u_sigma_RL"] <= 0:
-            raise ValueError("u_sigma_RL 必须为正数")
-        RewardProgram(result, "cpu")
+        check_recipe(result)
 
 
 def frame_image_inputs(directory, index):
@@ -42,7 +41,7 @@ def feedback_context(metrics, index):
     summary = {}
     episodes = {name: metrics[name].tolist() for name in ("scene_id", "candidate_id")}
     names = [*TASK_METRICS, "hit_count", "lift_height", "drop", "reward",
-             *(key for key in metrics if key.startswith(("vlm_signal_", "vlm_metric_")))]
+             *(key for key in metrics if key.startswith(("vlm_signal_", "vlm_obs_", "vlm_metric_")))]
     for name in names:
         values = metrics[name]
         finite = values[np.isfinite(values)]
@@ -80,10 +79,11 @@ def reflect(config, recipe, feedback_dir, recipe_id, *, knowledge_file, version,
     gripper_image = "omnipicker3.png" if gripper == OP3 else "omnipicker.png"
     images = [*hand_image_inputs(ROOT.parent / "data/gripper_picture" / gripper_image),
               *frame_image_inputs(frames, index)]
-    recipe_fields = ("operators", "metrics", "reward", "mapping_prior", "rationale")
+    recipe_fields = ("observables", "operators", "metrics", "reward", "mapping_prior", "rationale")
     current_program = {k: recipe[k] for k in ("recipe_id", *recipe_fields) if k in recipe}
     context = dict(task_id=recipe["task_id"], description=generation["description"],
-                   signals=SIGNALS, math_functions=sorted(MATH), current_recipe=current_program, task=task,
+                   signals=SIGNALS, **observable_context(), math_functions=sorted(MATH),
+                   current_recipe=current_program, task=task,
                    evaluation=dict(task_metrics=task_metrics, history=history.copy()))
     context.update(retrieve_priors(knowledge_file))
     gripper_prompt = ("prompts/omnipicker-3_characteristics.md" if gripper == OP3

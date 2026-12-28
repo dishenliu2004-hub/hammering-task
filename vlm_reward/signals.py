@@ -40,9 +40,11 @@ SIGNALS = {
 
 class EpisodeSignals:
     def __init__(self, grasp, recipe):
+        from .observables import ObservableTracker
         from .program import RewardProgram
 
         self.program = RewardProgram(recipe, grasp.device)
+        self.observables = ObservableTracker(grasp, self.program.observables)
         self.total = torch.zeros_like(grasp.values["task_success"])
         self.diagnostics = {}
         self.snapshots = self.total.new_zeros(grasp.num_envs, len(STAGES), len(SNAPSHOT_FIELDS))
@@ -63,6 +65,12 @@ class EpisodeSignals:
         for i, (stage, tick) in enumerate(zip(STAGES, ticks, strict=True)):
             if any(f"{stage}_{field}" in used for field in SNAPSHOT_FIELDS):
                 grasp.samples.append((steps == tick, partial(self._snapshot, grasp=grasp, index=i)))
+        # 自定义可观测量排在动作项自身采样之后，同一子步可读取刚更新的抬升与脱手状态。
+        self.observables.add_samples()
+
+    def reset(self, env_ids):
+        self.snapshots[env_ids] = 0
+        self.observables.reset(env_ids)
 
     def _snapshot(self, k, *, grasp, index):
         data = grasp._env.sim.data
@@ -91,4 +99,5 @@ class EpisodeSignals:
             signals[f"impulse_{i}"] = grasp.strike_impulse[:, i - 1]
             signals[f"hit_time_{i}"] = grasp.strike_first_hit_step[:, i - 1] * grasp._env.physics_dt
             signals[f"strike_force_{i}"] = values[f"strike_force_{i}"]
+        signals.update(self.observables.read())
         return signals
