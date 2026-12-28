@@ -7,6 +7,8 @@ import torch
 from tensordict import TensorDict
 from rsl_rl.models import MLPModel
 
+from generation.actions import grasp_action_dim
+
 
 def load_models(checkpoint, device="cuda:0", *, with_critic=False):
     """按旁置 run_config 加载 actor 及归一化统计，离线校准可另取 critic。"""
@@ -25,4 +27,4 @@ def load_models(checkpoint, device="cuda:0", *, with_critic=False):
         model.load_state_dict(weights[f"{name}_state_dict"])
         return model.eval()
 
-    return build("actor", 6), build("critic", 1) if with_critic else None
+    return build("actor", grasp_action_dim(saved["gripper"])), build("critic", 1) if with_critic else None

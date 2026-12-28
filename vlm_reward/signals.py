@@ -25,6 +25,9 @@ SNAPSHOT_FIELDS = {
 }
 OUTCOMES = {
     "lift_height": "抬升末端相对初态的锤子高度增量，m",
+    "lift_success": "抬升至少 0.12 m、末端双侧接触且抓抬最大障碍物穿透不超过 0.005 m，0/1",
+    "max_penetration": "从预抓到抬升结束，夹爪与支架或桌面的最大穿透深度，m",
+    "executed_width_m": "本次执行的闭合前目标开度，m",
     "seat_closure": "闭合末端基座与锤柄持续顶靠，0/1",
     "seat_lift": "抬升末端基座与锤柄持续顶靠，0/1",
     "hit_count": "本次尝试中有效命中的次数",

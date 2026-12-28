@@ -1,8 +1,9 @@
-"""共用的抓姿局部 6D 残差、抓取与固定三次敲击执行器。"""
+"""抓姿局部残差、OP3 预张开度与固定三次敲击执行器。"""
 
 from dataclasses import dataclass
 from functools import partial
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -13,8 +14,9 @@ from mjlab.utils.lab_api.math import (axis_angle_from_quat, quat_apply, quat_app
 
 from .enclosure import (build_enclosure_geometry, build_seating_geometry, compute_enclosure_score,
                         compute_handle_seating, compute_palm_depth_metrics, op3_slot_depth_score)
+from .grasp_hammer import EXTRA_DEPTH
 from .grippers import OP3, PREGRASP_DURATIONS
-from .resets import initialize_task, pregrasp_position
+from .resets import initialize_task, op3_opening, place_pregrasp, pregrasp_position
 from .rewards import force_mean_min
 
 DT = 0.02
@@ -93,25 +95,50 @@ class GraspResidualActionCfg(ActionTermCfg):
         return GraspResidualAction(self, env)
 
 
-def local_residual(actions, cfg):
-    """候选局部坐标系中的平移（米）和轴角（弧度）。"""
+def grasp_action_dim(gripper):
+    return 7 if gripper == OP3 else 6
+
+
+def local_residual(actions, cfg, seed_width):
+    """局部平移（米）、轴角（弧度）和 OP3 开度增量（米）。"""
     delta = torch.tanh(actions)
-    return torch.cat((delta[..., :3] * cfg.position_scale, delta[..., 3:] * cfg.rotation_scale), dim=-1)
+    parts = [delta[..., :3] * cfg.position_scale, delta[..., 3:6] * cfg.rotation_scale]
+    if actions.shape[-1] == 7:
+        u = delta[..., 6]
+        dw = u * torch.where(u >= 0, 0.100 - seed_width, seed_width - 0.015)
+        parts.append(dw.unsqueeze(-1))
+    return torch.cat(parts, dim=-1)
 
 
-def apply_local_residual(seed_pos, seed_quat, delta):
-    """将米和弧度表示的局部残差施加到候选抓姿。"""
+def apply_local_residual(seed_pos, seed_quat, delta, seed_tcp=None, final_tcp=None):
+    """OP3 绕未叠加额外深入量的抓取中心旋转，深入方向随最终姿态改变。"""
     identity = torch.zeros_like(seed_quat)
     identity[:, 0] = 1
-    final_pos = seed_pos + quat_apply(seed_quat, delta[:, :3])
-    local_rotation = quat_box_plus(identity, delta[:, 3:])
+    local_rotation = quat_box_plus(identity, delta[:, 3:6])
     final_quat = quat_mul(seed_quat, local_rotation)
+    offset = quat_apply(seed_quat, delta[:, :3])
+    if seed_tcp is not None:
+        depth = seed_pos.new_tensor([0., 0., EXTRA_DEPTH])
+        offset += (quat_apply(seed_quat, seed_tcp - depth)
+                   - quat_apply(final_quat, final_tcp - depth))
+    final_pos = seed_pos + offset
     return final_pos, final_quat, pregrasp_position(final_pos, final_quat)
 
 
-def refine_pose(seed_pos, seed_quat, actions, cfg):
+def refine_pose(task, actions, cfg, env_ids=slice(None)):
     """训练动作项和候选推理共用的局部残差合成。"""
-    return apply_local_residual(seed_pos, seed_quat, local_residual(actions, cfg))
+    width = task.bank["widths"][task.candidate_id[env_ids]]
+    delta = local_residual(actions, cfg, width)
+    seed_tcp = final_tcp = fingers = None
+    ctrl = task.open_ctrl[env_ids]
+    if actions.shape[-1] == 7:
+        _, seed_tcp, _ = op3_opening(task, width)
+        width = width + delta[:, 6]
+        ctrl, final_tcp, fingers = op3_opening(task, width)
+    pos, quat, pregrasp = apply_local_residual(
+        task.seed_pos[env_ids], task.seed_quat[env_ids], delta, seed_tcp, final_tcp)
+    return SimpleNamespace(pos=pos, quat=quat, pregrasp=pregrasp, delta=delta,
+                           width=width, ctrl=ctrl, tcp=final_tcp, fingers=fingers)
 
 
 class GraspResidualAction(ActionTerm):
@@ -137,7 +164,7 @@ class GraspResidualAction(ActionTerm):
         self.moving = torch.tensor(np.flatnonzero(np.isin(model.body_rootid,
             [model.body("gripper_dynamic_base").id, self.hammer])), device=self.device)
         self.gravity = torch.tensor(model.opt.gravity.copy(), dtype=torch.float32, device=self.device)
-        self._raw_action = torch.zeros((env.num_envs, 6), device=self.device)
+        self._raw_action = torch.zeros((env.num_envs, self.action_dim), device=self.device)
         self.head_local = self._raw_action.new_tensor(self.task.head_center).expand(env.num_envs, -1)
         self.face_local = self._raw_action.new_tensor(
             model.site("hammer_strike_face_center").pos).expand(env.num_envs, -1)
@@ -162,7 +189,7 @@ class GraspResidualAction(ActionTerm):
         self._world_mask = None
         self.values = {name: torch.zeros(env.num_envs, device=self.device) for name in (
             "capture", "lift_progress", "lift_success", "wrap", "orientation", "distance", "stability", "force",
-            "impact_impulse", "task_success", "drop",
+            "impact_impulse", "task_success", "drop", "max_penetration", "executed_width_m",
             "translation_drift", "rotation_drift", "mean_force",
             "valid_strike", "lift_height", "grasp_before_swing", "hold_fraction",
             "seat_closure", "seat_lift", "seat_before_swing", "peak_force",
@@ -219,7 +246,7 @@ class GraspResidualAction(ActionTerm):
 
     @property
     def action_dim(self):
-        return 6
+        return grasp_action_dim(self._env.cfg.gripper)
 
     @property
     def raw_action(self):
@@ -240,10 +267,18 @@ class GraspResidualAction(ActionTerm):
         # 不清除 reset 事件刚写入的场景及候选观测，也不推进其他环境的调度时钟。
 
     def process_actions(self, actions, env_ids=slice(None)):
+        env_ids = self.task.env_ids[env_ids]
         self._raw_action[env_ids] = actions
         self._substep = 0
-        pos, quat, pregrasp = refine_pose(
-            self.task.seed_pos[env_ids], self.task.seed_quat[env_ids], actions, self.cfg)
+        plan = refine_pose(self.task, actions, self.cfg, env_ids)
+        pos, quat, pregrasp = plan.pos, plan.quat, plan.pregrasp
+        self.values["executed_width_m"][env_ids] = plan.width
+        if self.op3:
+            # regrasp 已沿物理路径到达预抓位，保留对应世界的实际状态。
+            rows = self.task.place_gripper[env_ids].nonzero().flatten()
+            ids = env_ids[rows]
+            self.task.open_ctrl[ids] = plan.ctrl[rows]
+            place_pregrasp(self._env, ids, pregrasp[rows], quat[rows], plan.fingers[rows])
         data = self._env.sim.data
         self.final_pos[env_ids] = pos
         self.final_quat[env_ids] = quat
@@ -357,10 +392,12 @@ class GraspResidualAction(ActionTerm):
             samples.append((k == end, lambda k, name=name: self._store(self.values[name], self.seat_frames >= 5)))
         samples.append(((k == self.closure_end) | ((self.lift_end <= k) & (k <= self.unload_end)),
                         self._handle_contact))
+        samples.append(((0 < k) & (k <= self.lift_end), self._obstacle_contact))
         samples.append((k == self.closure_end, self._closure_snapshot))
         samples.append(((self.lift_end < k) & (k <= self.unload_end), self._track_drop))
         samples.append(((self.lift_end < k) & (k <= self.swing_start),
-                        lambda k: self._store(self.hold_steps, self.hold_steps + (self.bilateral & ~self.dropped))))
+                        lambda k: self._store(self.hold_steps, self.hold_steps + (
+                            (self.values["lift_success"] > 0) & self.bilateral & ~self.dropped))))
         samples.append((k == self.lift_end, self._lift_snapshot))
         samples.append((k == self.swing_start, self._swing_snapshot))
         samples.append(((self.swing_start < k) & (k <= self.unload_end), self._head_contact))
@@ -452,6 +489,12 @@ class GraspResidualAction(ActionTerm):
         self.left, self.right = valid[:, :half].any(-1), valid[:, half:].any(-1)
         self.bilateral = self.left & self.right
 
+    def _obstacle_contact(self, k):
+        contact = self._env.scene.sensors["obstacle_contact"]._compute_data()
+        depth = (-contact.dist.amin(dim=-1)).clamp_min(0)
+        peak = self.values["max_penetration"]
+        self._store(peak, torch.maximum(peak, depth))
+
     def _closure_snapshot(self, k):
         if self._env.cfg.record_shaping_scores:
             score = (op3_slot_depth_score(self.contact_forces) if self.op3 else
@@ -477,18 +520,17 @@ class GraspResidualAction(ActionTerm):
         # 抬升结束时写入抬升和几何评分。
         initial = self.task.bank["hammer_pos"][self.task.scene_id, 2]
         self._store(values["lift_height"], data.xpos[:, self.hammer, 2] - initial)
-        # 有效抬升 lift：锤子相对本场景初态的真实高度增量 >= lift_threshold，且双侧接触。
-        # lift_threshold 当前为 0.12 m；lift_success 是 0/1 日志值，也作为奖励的有效性门控。
-        # 抬升失败时几何分为零；有双侧接触时仍可获得部分抬升进展分。
-        lift = (values["lift_height"] >= self._env.cfg.lift_threshold) & bilateral
+        # 保留实测高度与接触，严重穿透的抓取不计有效抬升。
+        lift = ((values["lift_height"] >= self._env.cfg.lift_threshold) & bilateral
+                & (values["max_penetration"] <= self._env.cfg.penetration_threshold))
         self._store(values["lift_success"], lift)
         if not self._env.cfg.record_shaping_scores:
             self._plan_strike()
             return
         if self._env.cfg.reward_recipe is None:
             self._store(values["drop"], ~lift)
-        self._store(values["lift_progress"], (values["lift_height"] / self._env.cfg.lift_threshold).clamp(0, 1)
-                                      * bilateral)
+        progress = (values["lift_height"] / self._env.cfg.lift_threshold).clamp(0, 1)
+        self._store(values["lift_progress"], torch.where(bilateral, progress, 0.0))
 
         if self.op3:
             palm_gap, _ = compute_palm_depth_metrics(
@@ -502,24 +544,25 @@ class GraspResidualAction(ActionTerm):
             self._store(values["wrap"], torch.where(lift, 2 * self.closure_enclosure
                                  + 0.10 * values["seat_closure"] + 0.15 * values["seat_lift"], 0) / 1.5)
 
-        # 横向夹柄；按初态柄轴接近水平的程度，连续加权双向侧抓偏好。
+        # OP3 只评价是否横向夹柄，接近方向由策略选择。
         axis = torch.nn.functional.normalize(data.site_xpos[:, self.wide] - data.site_xpos[:, self.narrow], dim=-1)
         handle_axis = quat_apply(data.xquat[:, self.hammer], self.unit[:, 0])
         transverse = (1 - (axis * handle_axis).sum(-1).square()).clamp(0, 1)
-        initial_axis = quat_apply(self.task.bank["hammer_quat"][self.task.scene_id], self.unit[:, 0])
-        side = torch.nn.functional.normalize(torch.cross(self.unit[:, 2], initial_axis, dim=-1), dim=-1)
-        approach = quat_apply(self.final_quat, self.unit[:, 2])
-        side_score = (approach * side).sum(-1).square().clamp(0, 1)
-        # 初态倾角从 0° 到 30° 时，平躺权重从 1 衰减至 0。
-        flatness = (1.0 - initial_axis[:, 2].abs() / math.sin(math.pi / 6)).clamp(0.0, 1.0)
-        self._store(values["orientation"], ((1.0 - 0.6 * flatness) * transverse
-                                     + 0.6 * flatness * side_score) * lift)
+        orientation = transverse
+        if not self.op3:
+            initial_axis = quat_apply(self.task.bank["hammer_quat"][self.task.scene_id], self.unit[:, 0])
+            side = torch.nn.functional.normalize(torch.cross(self.unit[:, 2], initial_axis, dim=-1), dim=-1)
+            approach = quat_apply(self.final_quat, self.unit[:, 2])
+            side_score = (approach * side).sum(-1).square().clamp(0, 1)
+            flatness = (1.0 - initial_axis[:, 2].abs() / math.sin(math.pi / 6)).clamp(0.0, 1.0)
+            orientation = (1.0 - 0.6 * flatness) * transverse + 0.6 * flatness * side_score
+        self._store(values["orientation"], torch.where(lift, orientation, 0.0))
 
         # 沿柄轴投影评分。
         center = (data.site_xpos[:, self.wide] + data.site_xpos[:, self.narrow]) / 2
         head = data.xpos[:, self.hammer] + quat_apply(data.xquat[:, self.hammer], self.head_local)
         distance = ((center - head) * handle_axis).sum(-1)
-        self._store(values["distance"], (distance / self._env.cfg.distance_ref).clamp(0, 1) * lift)
+        self._store(values["distance"], torch.where(lift, (distance / self._env.cfg.distance_ref).clamp(0, 1), 0.0))
         # 按初始抓取关系规划后续轨迹，同时准备投影接触力所需的目标端面法向。
         self._plan_strike()
 
@@ -530,7 +573,8 @@ class GraspResidualAction(ActionTerm):
         values, bilateral = self.values, self.bilateral
         # 挥击前快照需已有效抬升、未锁存掉落且当前双侧有效接触。
         self._store(values["hold_fraction"], self.hold_fraction())
-        self._store(self.grasp_valid, (values["lift_success"] > 0) & bilateral & ~self.dropped)
+        reached_swing = (values["lift_success"] > 0) & ~self.dropped
+        self._store(self.grasp_valid, reached_swing & bilateral)
         self._store(values["grasp_before_swing"], self.grasp_valid)
         if self._env.cfg.record_shaping_scores:
             seat_bonus = (0.20 if self.op3 else 0.25 / 1.5) * self.grasp_valid * values["seat_before_swing"]
@@ -541,8 +585,9 @@ class GraspResidualAction(ActionTerm):
         else:
             reference_pos, reference_quat = self.relative_initial_pos, self.relative_initial_quat
         p, q = self._relative_pose()
-        self._store(values["translation_drift"], (p - reference_pos).norm(dim=-1))
-        self._store(values["rotation_drift"], quat_error_magnitude(reference_quat, q))
+        # 回放中未进入挥击阶段的尝试沿用训练结算时的零值。
+        self._store(values["translation_drift"], torch.where(reached_swing, (p - reference_pos).norm(dim=-1), 0.0))
+        self._store(values["rotation_drift"], torch.where(reached_swing, quat_error_magnitude(reference_quat, q), 0.0))
         if not self._env.cfg.record_shaping_scores:
             return
         x = torch.sqrt(0.5 * ((values["translation_drift"] / self._env.cfg.stability_position_scale).square()
@@ -581,7 +626,8 @@ class GraspResidualAction(ActionTerm):
         score_end = (strike_end + window_steps
                      if strike_id < NUM_STRIKES - 1 else self.unload_end)
         scoring = k <= score_end
-        hit = scoring & ~self.returning & touching & (force > 0)
+        held_contact = self.grasp_valid & ~self.dropped & ~self.returning & touching
+        hit = scoring & held_contact & (force > 0)
         self._store(self.strike_hits[:, strike_id], self.strike_hits[:, strike_id] | hit)
         self._store(values["valid_strike"], self.strike_hits.any(dim=-1).float())
         self._store(values["hit_count"], self.strike_hits.sum(dim=-1).float())
@@ -592,7 +638,7 @@ class GraspResidualAction(ActionTerm):
         self._store(self.strike_first_hit_step[:, strike_id], first)
         in_window = ((first > 0) & (k >= first) & (k - first < window_steps))
         self._store(self.strike_impulse[:, strike_id], self.strike_impulse[:, strike_id] + torch.where(
-            ~self.returning & touching & in_window,
+            held_contact & in_window,
             force * self._env.physics_dt, 0.0))
         actual_window_s = window_steps * self._env.physics_dt
         per_strike_mean_force = self.strike_impulse / actual_window_s
@@ -606,8 +652,8 @@ class GraspResidualAction(ActionTerm):
             self._store(values["force"], torch.where(~self.returning, force_reward, values["force"]))
 
         if strike_id == NUM_STRIKES - 1:
-            self._store(values["task_success"], self.strike_hits.all(dim=-1).float())
-            # 抓握状态仅用于提前卸载控制。
+            success = self.grasp_valid & ~self.dropped & self.strike_hits.all(dim=-1)
+            self._store(values["task_success"], success)
             active = ~self.finished & self.grasp_valid
             self._store(self.impact_started, self.impact_started | (active & touching & (force > 0)))
 

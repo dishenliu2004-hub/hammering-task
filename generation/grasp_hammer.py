@@ -19,6 +19,7 @@ if __name__ == "__main__":
 from generation.grippers import GRIPPERS, OMNIPICKER, OP3, PREGRASP_DISTANCE
 
 ANYGRASP_PY = "/home/ubuntu20/anaconda3/envs/hammer/bin/python"
+EXTRA_DEPTH = 0.03
 
 
 @cache
@@ -84,10 +85,17 @@ def _op3_response():
 
 
 @cache
-def op3_steady_qpos_table(steps=101):
-    """OP3 稳态控制量 [0, 1] 对应的标定手指关节构型表。"""
+def op3_steady_table(steps=101):
+    """按开度升序排列，控制量、TCP 和关节构型来自同一稳态。"""
     response = _op3_response()
-    return np.stack([response(control)[3] for control in np.linspace(0.0, 1.0, steps)])
+    controls = np.linspace(1.0, 0.0, steps)
+    widths, _, tcp, qpos = zip(*(response(control) for control in controls))
+    return np.asarray(widths), np.column_stack((controls, tcp, qpos))
+
+
+def op3_open_ctrl(widths):
+    calibrated_widths, states = op3_steady_table()
+    return np.interp(widths, calibrated_widths, states[:, 0])
 
 
 def _solve_opening(width, response):
@@ -245,7 +253,7 @@ def generate_grasps(model, data, frame, *, full_scene=False, workspace_bounds=No
     return grasps, candidate_to_mount(grasps, 0, gripper=gripper) if convert_first else None
 
 
-def candidate_to_mount(grasps, i, *, extra_depth=0.03, gripper=OP3):
+def candidate_to_mount(grasps, i, *, extra_depth=EXTRA_DEPTH, gripper=OP3):
     """复用同一开度标定与 mount/TCP 转换；候选输入为世界坐标。"""
     _, gripper_open_ctrl, tcp_offset = _OPENING[gripper](grasps["widths"][i])
 

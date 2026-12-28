@@ -19,7 +19,8 @@ from mjlab.utils.lab_api.math import quat_apply
 
 from .collection import HammerCollectionEnv, candidate_batches, hammer_groups
 from .env_cfg import make_env_cfg
-from generation.actions import local_residual
+from generation.actions import grasp_action_dim, local_residual
+from generation.grasp_hammer import EXTRA_DEPTH
 from generation.grippers import add_gripper_argument
 from generation.measurements import evaluation_summary, mean_strike_force, write_evaluation_csv
 from generation.observations import sync_data
@@ -86,6 +87,7 @@ def _replay_feedback(wrapper, rows, actions, directory, indices):
     pairs = [(rows[i]["scene_id"], rows[i]["candidate_id"]) for i in indices]
     stages = {getattr(term, stage): stage for stage in ("closure_end", "lift_end", "swing_start", "swing_end")}
     outcome_names = (
+        "executed_width_m", "max_penetration",
         "lift_success", "grasp_before_swing", "wrap", "seat_closure", "seat_lift", "seat_before_swing",
         "stability", "translation_drift", "rotation_drift", "drop", "recovery_hold", "strike_force_1",
         "strike_force_2", "strike_force_3", "task_success", "hit_progress", "hold_fraction",
@@ -152,7 +154,7 @@ def main():
     parser.add_argument("--hammer-head-extra-mass", type=float, default=0.0)
     parser.add_argument("--grasp-depth-offset", type=float, default=0.0,
                         help="相对缓存抓姿沿接近方向的深度偏移（米）")
-    parser.add_argument("--output", type=Path, help="保存汇总指标的 CSV 或逐场景指标及局部 6 维残差的 NPZ")
+    parser.add_argument("--output", type=Path, help="保存汇总 CSV 或含局部位姿残差和 OP3 开度增量（米）的逐场景 NPZ")
     parser.add_argument("--resume", action="store_true", help="沿用 --output 对应的抓姿记录，继续 VLM 测试")
     parser.add_argument("--replay-grasps", type=Path, help="读取已保存的 VLM 抓姿，可配合 --viewer native 回放")
     parser.add_argument("--feedback-dir", type=Path, help="输出代表性尝试的阶段关键帧和索引")
@@ -199,13 +201,13 @@ def main():
                 decisions = generate_grasps(
                     args.data_file, scenes, {h: w.unwrapped.sim.mj_model for h, (w, _) in groups.items()},
                     args.knowledge, args.vlm_config, gripper_name=args.gripper, concurrency=args.vlm_concurrency,
-                    extra_depth=0.03 + args.grasp_depth_offset,
+                    extra_depth=EXTRA_DEPTH + args.grasp_depth_offset,
                     previous=previous,
                     save=partial(_write_grasps, replay_file, args) if replay_file is not None else None)
         print(f"Evaluation: policy={'trained' if trained_policy else 'zero'}, selection={args.selection}, "
               f"scenes={len(scenes)}", flush=True)
         rows = [None] * len(scenes)
-        actions = torch.empty((len(scenes), 6), device=args.device)
+        actions = torch.empty((len(scenes), grasp_action_dim(args.gripper)), device=args.device)
         residuals = torch.empty_like(actions)
         completed = 0
         for wrapper, indices in groups.values():
@@ -243,7 +245,8 @@ def main():
                         action = (policy(wrapper.get_observations()) if policy is not None else
                                   torch.zeros((count, env.action_manager.total_action_dim), device=env.device))
                         if args.output and not output_csv:
-                            residual = local_residual(action, env.cfg.actions["grasp"])
+                            residual = local_residual(action, env.cfg.actions["grasp"],
+                                                      bank["widths"][env.hammer.candidate_id])
                             if args.selection == "sdk":
                                 residual[:, 2] += args.grasp_depth_offset
                             residuals[batch] = residual[:len(batch)]

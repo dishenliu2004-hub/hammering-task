@@ -28,16 +28,17 @@ def _episode_pointcloud(episode, depth, scene):
     raw = grasp["anygrasp"]
     seed_rot = np.asarray(raw["rotations"], dtype=float)
     seed_center = np.asarray(raw["translations"], dtype=float) + (raw["depths"] + raw["extra_depth_m"]) * seed_rot[:, 0]
-    seed_mount = Rotation.from_quat(grasp["seed_quat"])
+    tool = episode["scene"]["tool_pose_world"]
+    actor_center = np.asarray(tool["position_m"]) + Rotation.from_quat(tool["quaternion_xyzw"]).apply(
+        grasp["planned_grasp_center_tool_m"])
     final_mount = Rotation.from_quat(grasp["final_quat"])
-    actor_center = np.asarray(grasp["final_pos"], dtype=float) + final_mount.apply(
-        seed_mount.inv().apply(seed_center - grasp["seed_pos"]))
     mount_mat = final_mount.as_matrix()
     actor_rot = np.column_stack((mount_mat[:, 2], mount_mat[:, 1], -mount_mat[:, 0]))
     return dict(
         scene=scene_pointcloud_summary(xyz, normals, [seed_center]),
         top=grasp_pointcloud_summary(xyz, normals, seed_center, seed_rot, raw["widths"]),
-        actor=grasp_pointcloud_summary(xyz, normals, actor_center, actor_rot, raw["widths"]),
+        actor=grasp_pointcloud_summary(xyz, normals, actor_center, actor_rot,
+                                       episode["episode_metrics"]["executed_width_m"]),
     )
 
 
@@ -203,11 +204,12 @@ def _extraction_context(episodes, pointclouds, statistics_result, historical_pri
                 approach_axis_tool=grasp["seed_approach_axis_tool"], closing_axis_tool=grasp["seed_closing_axis_tool"]),
             planned_actor_grasp=dict(
                 **pc["actor"],
+                width_m=episode["episode_metrics"]["executed_width_m"],
                 center_tool_m=grasp["planned_grasp_center_tool_m"],
                 mount_pose_tool=grasp["final_pose_tool"], pregrasp_pose_tool=grasp["pregrasp_pose_tool"]),
             features=episode["features"], outcome=episode["outcome"],
             episode_metrics={key: episode["episode_metrics"][key] for key in (
-                "lift_height", "seat_closure", "seat_lift", "seat_before_swing",
+                "lift_height", "max_penetration", "seat_closure", "seat_lift", "seat_before_swing",
                 "hit_count", "mean_force", "peak_force", "impact_impulse", "recovery_hold",
                 "hit_1", "hit_2", "hit_3", "strike_impulse_1", "strike_impulse_2", "strike_impulse_3")},
         ))
@@ -222,7 +224,7 @@ def _extraction_context(episodes, pointclouds, statistics_result, historical_pri
             planning="候选中心、安装位姿、预抓位姿及方向均为规划信息，不是实测接触。",
             shaping_scores=["wrap", "stability", "force", "orientation", "distance"],
             force="strike_force_n、mean_force、peak_force 为 N；strike_impulse 和 impact_impulse 为 N·s。",
-            drift="现有 translation_drift_m / rotation_drift_rad 是挥击前快照，不是逐次敲击期间的漂移轨迹。",
+            drift="translation_drift_m 和 rotation_drift_rad 仅记录挥击前快照。抬升失败或挥击前已脱手时的零值表示未到达该阶段。",
             units="平移 m，旋转轴角 rad，四元数 xyzw；工具坐标 +X 沿握持段指向自由端，+Z 为任务载荷方向。")))
     context["episodes"] = _compact_episodes(context["episodes"])
     context["dataset_statistics"] = _compact_statistics(context["dataset_statistics"])

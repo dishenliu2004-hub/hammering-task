@@ -23,7 +23,8 @@ from .signals import SIGNALS
 
 ROOT = Path(__file__).resolve().parent
 TASK_METRICS = ("task_success", "mean_force")
-SUMMARY_METRICS = (*TASK_METRICS, "hit_count", "lift_height", "drop", "reward")
+SUMMARY_METRICS = (*TASK_METRICS, "hit_count", "lift_height", "lift_success", "max_penetration",
+                   "executed_width_m", "drop", "reward")
 
 
 def _validate_reflection(result):
@@ -40,7 +41,7 @@ def frame_image_inputs(directory, index):
 def feedback_context(metrics, index):
     summary = {}
     episodes = {name: metrics[name].tolist() for name in ("scene_id", "candidate_id")}
-    names = [*TASK_METRICS, "hit_count", "lift_height", "drop", "reward",
+    names = [*SUMMARY_METRICS,
              *(key for key in metrics if key.startswith(("vlm_signal_", "vlm_obs_", "vlm_metric_")))]
     for name in names:
         values = metrics[name]

@@ -181,7 +181,7 @@ class RewardProgram:
 # ---------------------------------------------------------------------------
 # 提交前试算：零值、极值与随机值下，逐子步表达式和整份奖励程序都必须输出有限值。
 
-FLAG_SIGNALS = {"seat_closure", "seat_lift", "task_success", "drop", "hit_1", "hit_2", "hit_3"}
+FLAG_SIGNALS = {"seat_closure", "seat_lift", "lift_success", "task_success", "drop", "hit_1", "hit_2", "hit_3"}
 
 
 def _signal_range(name, prior):
@@ -189,6 +189,10 @@ def _signal_range(name, prior):
         return "flag", 1
     if name == "hit_count":
         return "int", 3
+    if name == "max_penetration":
+        return "nonneg", 0.1
+    if name == "executed_width_m":
+        return "between", (0.015, 0.100)
     if name == "handle_radius":
         return "between", (0.008, 0.03)
     if name == "handle_half_length":

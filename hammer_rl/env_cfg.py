@@ -42,6 +42,7 @@ class HammerEnvCfg(ManagerBasedRlEnvCfg):
     spring_stiffness_range: tuple = (0.8, 1.2)
 
     lift_threshold: float = 0.12  # 有效抬升高度，m
+    penetration_threshold: float = 0.005  # 抓取至抬升结束允许的最大障碍物穿透，m
     distance_ref: float = 0.315  # 距离归一化尺度，m
     stability_position_scale: float = 0.015  # 相对平移尺度，m
     stability_rotation_scale: float = math.pi / 36  # 相对旋转尺度，5°
@@ -79,6 +80,8 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
     model = hammer_scene_spec(scene, hammer_head_extra_mass, hammer_model_id).compile()
     opt = model.opt
     action = GraspResidualActionCfg(entity_name="gripper_mount")
+    if gripper == OP3:
+        action.rotation_scale = 2 * math.pi / 3
     # 一个环境 step 完成一次抓取和敲击尝试。
     decimation = attempt_substeps(
         opt.timestep, action.unload_time, action.recover_time)
@@ -108,6 +111,10 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
             primary=ContactMatch(mode="body", pattern=HEAD_COLLISION_BODY),
             secondary=ContactMatch(mode="geom", pattern="cylinder_cylinder_endface_collision"),
             fields=("found", "force"), reduce="netforce"),
+        ContactSensorCfg(name="obstacle_contact",
+            primary=ContactMatch(mode="body", pattern=("support_L_support", "table")),
+            secondary=ContactMatch(mode="subtree", pattern="gripper_dynamic_base"),
+            fields=("dist",), reduce="mindist", num_slots=1),
     )
 
     physics = resets.randomize_omnipicker_physics if gripper == OMNIPICKER else resets.randomize_physics
@@ -149,7 +156,7 @@ def make_env_cfg(hammer_head_extra_mass=0.0, *, data_file="weight/hammer_rl/rese
         metrics={"collect": MetricsTermCfg(func=collect_attempt, per_substep=True),
                  **{name: MetricsTermCfg(func=measured_value, params={"name": name}, reduce="last")
                     for name in ("capture", "lift_progress", "lift_success", "wrap", "orientation", "distance", "stability", "force",
-                        "impact_impulse", "task_success", "drop",
+                        "impact_impulse", "task_success", "drop", "max_penetration", "executed_width_m",
                         "translation_drift", "rotation_drift", "mean_force", "valid_strike",
                         "lift_height", "grasp_before_swing", "hold_fraction",
                         "seat_closure", "seat_lift", "seat_before_swing", "peak_force",

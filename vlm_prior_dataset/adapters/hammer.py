@@ -8,7 +8,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 import torch
 
-from generation.actions import refine_pose
+from generation.actions import grasp_action_dim, refine_pose
 from generation.resets import pregrasp_position
 from generation.grippers import GRIPPERS, OP3
 from hammer_rl.collection import candidate_batches
@@ -84,17 +84,17 @@ def _episode(env, source, scene_id, candidate_id, index, action, refined, profil
     geometry, frame = _model_geometry(env.sim.mj_model, scene_value("graspable_size"), profile, gripper)
     seed_position = env.hammer.seed_pos[index].cpu().numpy().copy()
     seed_rotation = _rotation(env.hammer.seed_quat[index].cpu().numpy())
-    final_position, final_quaternion, pregrasp_point = [value[index].cpu().numpy() for value in refined]
+    final_position, final_quaternion, pregrasp_point = [
+        value[index].cpu().numpy() for value in (refined.pos, refined.quat, refined.pregrasp)]
     final_rotation = _rotation(final_quaternion)
     raw = {name: bank[name][candidate_id].cpu().numpy().tolist() for name in
            ("translations", "rotations", "depths", "widths", "scores")}
     extra_depth = profile["gripper_profile"]["candidate_extra_depth_m"]
-    # 从缓存转换结果还原同候选的 TCP 偏移，保持原开度标定，不再次执行夹爪仿真。
     seed_center = np.asarray(raw["translations"]) + (raw["depths"] + extra_depth) * np.asarray(raw["rotations"])[:, 0]
-    tcp_offset = seed_rotation.inv().apply(seed_center - seed_position)
+    tcp_offset = (refined.tcp[index].cpu().numpy() if env.cfg.gripper == OP3
+                  else seed_rotation.inv().apply(seed_center - seed_position))
     center = final_position + final_rotation.apply(tcp_offset)
-    action_cfg = env.cfg.actions["grasp"]
-    delta = np.tanh(action.cpu().numpy())
+    delta = refined.delta[index]
     seed_world = pose(seed_position, seed_rotation)
     seed_pregrasp_world = pose(pregrasp_position(
         env.hammer.seed_pos[index:index + 1], env.hammer.seed_quat[index:index + 1])[0].cpu().numpy(), seed_rotation)
@@ -141,15 +141,15 @@ def _episode(env, source, scene_id, candidate_id, index, action, refined, profil
             pregrasp_pose_tool=relative_pose(tool_world, pregrasp_world),
             action_raw=action.cpu().tolist(),
             anygrasp_depth_m=raw["depths"], candidate_extra_depth_m=extra_depth,
-            delta_translation_local_m=(delta[:3] * action_cfg.position_scale).tolist(),
-            delta_rotation_axis_angle_local_rad=(delta[3:] * action_cfg.rotation_scale).tolist(),
+            delta_translation_local_m=delta[:3].tolist(),
+            delta_rotation_axis_angle_local_rad=delta[3:6].tolist(),
             approach_axis_tool=tool_rotation.inv().apply(final_rotation.apply(
                 profile["gripper_profile"]["approach_axis_mount_local"])).tolist(),
             closing_axis_tool=tool_rotation.inv().apply(final_rotation.apply(gripper["closing_axis"])).tolist(),
             closing_axis_source="home_contact_site_geometry_planned_not_actual_contact",
             planned_seed_grasp_center_tool_m=tool_rotation.inv().apply(seed_center - tool_position).tolist(),
             planned_grasp_center_tool_m=tool_rotation.inv().apply(center - tool_position).tolist(),
-            planned_center_semantics="refined_mount_plus_cached_candidate_tcp_offset_not_measured_contact",
+            planned_center_semantics="refined_mount_plus_executed_width_tcp_offset_not_measured_contact",
         ),
         visual_evidence=[],
     )
@@ -197,7 +197,7 @@ def collect(args):
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
     episodes, rows = [None] * episodes_count, [None] * episodes_count
-    actions = torch.empty((episodes_count, 6), device=args.device)
+    actions = torch.empty((episodes_count, grasp_action_dim(args.gripper)), device=args.device)
     actor, _ = load_models(args.checkpoint, args.device, with_critic=False)
     completed = 0
     with evaluation_groups(args, model_ids[scene_ids], saved["hammer_head_extra_mass"],
@@ -210,7 +210,7 @@ def collect(args):
                 positions = indices[first:first + env.num_envs]
                 with torch.no_grad():
                     action = actor(wrapper.get_observations())
-                    refined = refine_pose(env.hammer.seed_pos, env.hammer.seed_quat, action, env.cfg.actions["grasp"])
+                    refined = refine_pose(env.hammer, action, env.cfg.actions["grasp"])
                     # wrapper.step 会自动 reset，因此在执行前快照场景、候选和规划位姿。
                     batch = [_episode(env, dict(source, episode_index=positions[index],
                                                split="eval" if splits[scene] else "train"), scene, candidate,

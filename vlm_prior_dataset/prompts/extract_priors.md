@@ -2,7 +2,7 @@
 
 ## 任务和证据边界
 
-每个场景只回放一次最高分 AnyGrasp 候选经 Actor 局部 6D 残差调整后的抓姿。planned_top_candidate 是原始规划，planned_actor_grasp 与 features 是调整后的规划，结果只属于后者。两者不构成同场景对照实验。Actor 不重新选开度。抓姿生成 VLM 则可借鉴多个候选，自行给出一组绝对位置、旋转、开度与深度。
+每个场景只回放一次最高分 AnyGrasp 候选经 Actor 调整后的抓姿。OP3 的七维动作同时调整局部平移、旋转和预张开度。planned_top_candidate 是原始规划，planned_actor_grasp 与 features 是调整后的规划，结果只属于后者。对比两者的 width_m 时，统计中的 executed_width_m 对应调整后的预张开度。抓姿生成 VLM 可借鉴多个候选，自行给出一组绝对位置、旋转、开度与深度。
 
 执行器沿接近轴从后退 0.10 m 的预抓位直线进给，闭合一次，沿世界 +Z 抬升 0.15 m，转运、蓄势、三击、两次击间回程、末击卸载。轨迹以初始工具相对夹爪的关系规划。夹爪为单自由度对称平行双指（双指同步平动闭合，无被动扭簧顺应或远节回勾包络，任一侧提前碰阻都会导致整体闭合受阻；闭合过程伴随指尖沿接近轴前伸），不能主动手内调整、换指、追加闭合、重抓、改变摆放、下一击纠偏或改轨迹。所有知识都必须能改变抓前选择。
 
@@ -17,7 +17,8 @@
 
 结合 dataset_statistics 与逐场景事实，按下列阶段分别比较。各组有重叠，行内 n 是分母。failure_stages 是旧版互斥摘要，会优先按闭合快照归类，不可用来推断实际中止时刻。
 
-1. capture 是闭合末帧有接触的指侧比例，0、0.5、1 均需追踪实际 lift_success。对比双侧接触却未离台、闭合接触不全却成功抬升的情况。lift_height 是工具实际上升量，lift_success 还要求双侧有效接触。seat_closure、seat_lift、seat_before_swing 分别指三个阶段末短窗口内的基座前端顶靠，缺失表示未知；在单自由度平行夹爪上，基座顶靠不能代替双侧平行指垫压实，反需核查是否存在过深顶推或阻挡闭合。
+1. capture 是闭合末帧有接触的指侧比例。有效抬升要求升高至少 0.12 m、双侧有效接触且抓抬阶段夹爪与支架或桌面的最大穿透 max_penetration 不超过 0.005 m。结合 seat_closure、seat_lift、seat_before_swing 区分贴掌支承和进给时单侧碰阻。
+   approach_side_alignment 是接近轴与侧向单位向量的点积平方，侧向取底板法向与柄轴的叉积方向。越接近 1 越接近两侧切入，柄轴与底板法向夹角小于 10° 时为 null。按摆放倾角、可见净空及执行开度对比侧抓与其他方向的穿透、捕获和有效抬升。
 2. 只在有效抬升组比较转运。hold_fraction 只覆盖抬升后到挥击前。translation_drift_m、rotation_drift_rad 是挥击前快照，不能还原逐击滑移。wrap、stability 等是评分。先看 grasp_before_swing 再分析动态结果，不把早期失败的零命中归为击面失准。
 3. 在 grasp_before_swing=1 组内，分开看 drop、hit_1/2/3 的顺序、recovery_hold 与 task_success。drop 无精确时刻，不能认定掉在某一击或由某种力导致。recovery_hold 是前两次回程达标比例，不代表击面已复原或末击仍持有。三击全中还需终局持握，drop=0 也不能代替 task_success。
 4. 在完整成功组比较每击窗口平均力 strike_force_n、各击 strike_impulse_1/2/3、最弱一击与一致性。漏击的零值不作为有效力度，零命中时 mean_force 为 null。不要以峰值或总冲量替代三击质量。
@@ -30,13 +31,13 @@
 |---|---|---|
 | scene_suitability | 物体与支撑面何处接触、何处悬空或有间隙？适于抵抗重心偏置与冲击的握持区能否容纳双侧平行指垫进入、稳定夹紧并独立承载？ | 初始接触与间隙线索、支撑几何、离台与连续持握反例 |
 | exposed_region | 哪些直段真正外露，哪些看得见却没有背侧余量？ | RGB-D、支撑相对位姿、遮挡与反例 |
-| approach_path | 从哪侧、哪个倾角能让张开的对称双指、外侧连杆肘部和基座走完整段进路？ | 预抓与终点、接近轴、支架及台面，不能凭失败断言碰撞 |
+| approach_path | 斜放时若正面进深受阻，绕柄从开放侧切入能否保留足够的进给和闭合空间？ | approach_side_alignment、max_penetration、侧向与前方净空、有效抬升 |
 | grip_position | 沿柄选哪一截，才能同时保留两指指宽及重端力矩余量？ | 未截断投影、接近线最近截面、两端余量与抬升后保持 |
 | section_center | 接近线相对截面偏向哪边，需怎样横向回中以避免单自由度同步闭合时单侧先碰阻？ | 中心、接近轴、capture、lift_success |
 | closure_orientation | 闭合方向如何让对称双指平行指垫正对握持段两侧，形成对称平贴接触并留出低侧净空？ | 闭合轴、沿握持段的落点、双侧捕获 |
-| closure_span | 给定闭合方向，预张开度能否容下局部截面与对准余量，同时避免开度过大导致外侧连杆过宽或闭合前伸顶阻？ | 原开度、有效横跨量与双侧捕获 |
-| enclosure_depth | 进给多深能让握持段充分落入指垫平直主夹持区，同时避免仅尖端浅捏或过深触碰内侧连杆？ | 基座与 TCP 相对截面、wrap |
-| palm_support | 基座前端与内侧连杆是否保留足够净空，避免过深顶推物体或卡死单自由度同步闭合？ | 对比 seat_closure、seat_lift、seat_before_swing 与后续保持 |
+| closure_span | 预张开度能否容下局部截面与对准余量，同时避免外侧连杆或前伸的指尖碰阻？ | 原开度、执行开度、可见横跨量与双侧捕获 |
+| enclosure_depth | 哪些方向可使柄身进入近端指垫或内连杆深腔，减少指尖浅捏？ | 基座与 TCP 相对截面、wrap、max_penetration |
+| palm_support | 掌面顶靠与双侧夹紧能否共同支承锤柄，哪些单侧碰阻会妨碍闭合？ | seat_closure、seat_lift、seat_before_swing 与后续保持 |
 | lift_clearance | 夹爪与工具共同上移能否脱离支撑，离台后有无独立承托？ | lift_height、lift_success、seat_lift 与捕获反例 |
 | transport_hold | 哪种握点或支撑布局能限制转运时的抽滑与俯仰？ | 有效抬升后的保持比例、挥击前漂移与有效持握 |
 | swing_retention | 加速与制动时，哪些接触能限制沿握持段或朝指尖方向的抽脱？ | 挥击前有效组的贴靠、drop、命中序列，只能估计风险 |

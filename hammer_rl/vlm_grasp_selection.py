@@ -10,7 +10,7 @@ import numpy as np
 from openai import APIConnectionError
 import yaml
 
-from generation.grasp_hammer import candidate_to_mount
+from generation.grasp_hammer import EXTRA_DEPTH, candidate_to_mount, op3_open_ctrl
 from generation.grippers import GRIPPERS, OMNIPICKER, OP3
 from generation.prepare import export_scene_context
 from mapping.omnipicker_adapter import gripper_description, home_gripper_reference, load_gripper_home
@@ -47,9 +47,10 @@ reference_rotation 第 0 列为 G 系闭合方向，home_tcp_offset_G_m 为 home
 夹爪特性与输出的对应：rotations 列 1（开口闭合方向）对应双侧对称平行指垫的对向方向（hand_narrow_* 与 hand_wide_* 仅为接口兼容命名，
 两指几何与摩擦完全对称），列 0 为夹爪接近方向；widths 决定闭合前的指尖预张开度（开度越大，外侧肘部横向跨度越宽且闭合时指尖沿接近轴前伸越明显）；
 translations 与 depths 沿列 0 共同决定锤柄相对平行指垫（proximal/distal/tip）、内侧连杆（link17/link27）与基座前端的深入位置。
-OmniPicker-3 不具备欠驱动回勾包络功能：应使锤柄充分落入双侧对称指垫的平直主夹持区（distal 及 tip 近端）形成稳固平贴夹持，
-避免仅靠尖端浅捏，也避免过深触碰内侧连杆或基座前端导致单自由度同步闭合受阻。
-如何权衡有效平行夹持深度、预张开度、深度图净空、接近与闭合路径的碰撞风险以及抬升和挥击中的持锤载荷，由你自主决定。
+净空允许时，优先让锤柄贴靠掌面，由两侧内连杆或近端指垫夹紧。避免单侧提前撞到台面、支架或锤头。
+斜放时若正面深入受阻，比较绕柄从开放侧切入的方案。底部贴台时注意下方手指能否进入。
+调整 rotations 后按新接近轴 a 和目标 TCP 重算 translations = TCP - (depths + candidate_extra_depth_m) × a，
+并按新闭合方向上的可见截面宽度调整 widths。执行端按该开度重新标定基座位置。
 
 {GRIPPER_PROMPT}
 
@@ -108,6 +109,8 @@ def scene_context(bank, scene_id, model, profile, gripper, depth_offset=0.0):
                                     bank["camera_pos"][scene_id], bank["camera_quat"][scene_id])
     candidates, centers = [], []
     start, end = bank["offsets"][scene_id:scene_id + 2]
+    op3 = profile["gripper_profile"]["id"] == "omnipicker3_parallel_two_finger"
+    controls = op3_open_ctrl(bank["widths"][start:end]) if op3 else bank["open_ctrl"][start:end]
     for candidate_id in range(start, end):
         raw = {key: bank[key][candidate_id].tolist()
                for key in ("translations", "rotations", "depths", "widths", "scores")}
@@ -127,7 +130,7 @@ def scene_context(bank, scene_id, model, profile, gripper, depth_offset=0.0):
         candidates.append(dict(candidate_id=candidate_id, candidate_index=candidate_id - int(start),
                                **raw, mount_pose_world=mount_world,
                                mount_pose_tool=relative_pose(tool_world, mount_world),
-                               gripper_open_ctrl=float(bank["open_ctrl"][candidate_id]),
+                               gripper_open_ctrl=float(controls[candidate_id - start]),
                                **grasp_pointcloud_summary(xyz, normals, center, bank["rotations"][candidate_id],
                                                           raw["widths"]),
                                **grasp, **{key: features[key] for key in (
@@ -196,7 +199,7 @@ def grasp_decision(scene_id, result, extra_depth, *, gripper=OMNIPICKER):
 
 
 def generate_grasps(data_file, scenes, models, knowledge, config_file, *, gripper_name=OP3,
-                    concurrency=4, extra_depth=0.03, previous=(), save=None):
+                    concurrency=4, extra_depth=EXTRA_DEPTH, previous=(), save=None):
     """沿用已有抓姿，逐场景生成并保存缺少的抓姿。"""
     decisions = {item["scene_id"]: item for item in previous}
     remaining = [scene_id for scene_id in scenes if scene_id not in decisions]

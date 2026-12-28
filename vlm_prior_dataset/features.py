@@ -41,17 +41,24 @@ def extract_features(episode, profile):
     def support_angle(direction):
         return float(np.degrees(np.arccos(np.clip(abs(np.dot(rotation.apply(direction), normal)), 0, 1))))
 
+    axis_angle = support_angle(axis)
+    axis_support = rotation.apply(axis)
+    approach = rotation.apply(grasp["approach_axis_tool"])
+    side = np.cross(normal, axis_support)
+    # 近竖直时底板法向与柄轴无法确定稳定的侧向。
+    side_alignment = None if axis_angle < 10 else float((approach @ side) ** 2 / (side @ side))
+
     return dict(
         graspable_length_m=length, graspable_width_m=width,
         graspable_aspect_ratio=length / width,
         width_to_gripper_aperture=width / geometry["gripper_max_aperture_m"],
         functional_end_offset_normalized=float(np.linalg.norm(functional - start) / length),
         tool_pose_in_support_frame=tool_in_support,
-        graspable_axis_support_angle_deg=support_angle(axis),
+        graspable_axis_support_angle_deg=axis_angle,
         task_load_axis_support_angle_deg=support_angle(load),
         support_normal_tool=rotation.inv().apply(normal).tolist(),
-        approach_axis_support=rotation.apply(grasp["approach_axis_tool"]).tolist(),
-        graspable_axis_support=rotation.apply(axis).tolist(),
+        approach_axis_support=approach.tolist(), approach_side_alignment=side_alignment,
+        graspable_axis_support=axis_support.tolist(),
         task_load_axis_support=rotation.apply(load).tolist(),
         tool_position_support_normalized=(np.asarray(tool_in_support["position_m"]) / length).tolist(),
         grasp_region_s=float(np.clip(s, 0, 1)), grasp_region_s_unclipped=s,
@@ -89,7 +96,7 @@ def outcome_category(episode):
 NORMALIZED_GEOMETRY = ("graspable_aspect_ratio", "width_to_gripper_aperture",
                        "functional_end_offset_normalized")
 GRASP_METRICS = ("capture", "lift_success", "grasp_before_swing", "hold_fraction", "wrap", "stability",
-                 "translation_drift_m", "rotation_drift_rad", "drop")
+                 "translation_drift_m", "rotation_drift_rad", "drop", "max_penetration")
 STRIKE_METRICS = ("hit_progress", "hit_count", "mean_force", "peak_force", "impact_impulse",
                   "recovery_hold", "task_success")
 FEATURE_FIELDS = (*NORMALIZED_GEOMETRY, "grasp_region_s", "grasp_region_s_unclipped",
@@ -98,7 +105,7 @@ FEATURE_FIELDS = (*NORMALIZED_GEOMETRY, "grasp_region_s", "grasp_region_s_unclip
                   "grasp_to_functional_end_distance", "grasp_to_functional_end_distance_normalized",
                   "grasp_to_center_of_mass_distance_normalized", "tool_mass_kg", "tool_inertia",
                   "tool_position_support_normalized", "graspable_axis_support_angle_deg",
-                  "task_load_axis_support_angle_deg", *PC_FEATURE_FIELDS)
+                  "task_load_axis_support_angle_deg", "approach_side_alignment", *PC_FEATURE_FIELDS)
 
 
 def _summary(values, rng):
@@ -142,7 +149,7 @@ def _metric_columns(episodes):
 
 
 def _feature_columns(episodes):
-    columns = {}
+    columns = {"executed_width_m": np.asarray([e["episode_metrics"]["executed_width_m"] for e in episodes])}
     for field in FEATURE_FIELDS:
         values = np.asarray([episode["features"][field] for episode in episodes], dtype=float)
         if values.ndim == 1:
@@ -218,15 +225,21 @@ def statistics(episodes):
     interactions = []
     for first, second in (("grasp_region_s", "depth_adjustment_normalized"),
                           ("grasp_to_functional_end_distance_normalized", "tool_mass_kg"),
-                          ("width_to_gripper_aperture", "graspable_axis_support_angle_deg")):
+                          ("width_to_gripper_aperture", "graspable_axis_support_angle_deg"),
+                          ("graspable_axis_support_angle_deg", "approach_side_alignment"),
+                          ("executed_width_m", "approach_side_alignment")):
         x, y = features[first], features[second]
-        xmid, ymid = np.median(x), np.median(y)
+        paired = np.isfinite(x) & np.isfinite(y)
+        if not paired.any():
+            continue
+        xmid, ymid = np.median(x[paired]), np.median(y[paired])
         for xhigh in (False, True):
             for yhigh in (False, True):
-                mask = ((x > xmid) if xhigh else (x <= xmid)) & ((y > ymid) if yhigh else (y <= ymid))
+                mask = paired & ((x > xmid) == xhigh) & ((y > ymid) == yhigh)
                 interactions.append(dict(features=[first, second], median_thresholds=[float(xmid), float(ymid)],
                     above_median=[xhigh, yhigh], n=int(mask.sum()),
-                    outcomes={key: _summary(metrics[key][mask], rng) for key in (*targets, "hit_count", "mean_force")}))
+                    outcomes={key: _summary(metrics[key][mask], rng) for key in (
+                        *targets, "hit_count", "mean_force", "max_penetration")}))
     result["feature_interactions"] = interactions
     return result
 

@@ -8,7 +8,7 @@ from tensordict import TensorDict
 from mjlab.managers.event_manager import RecomputeLevel, requires_model_fields
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_conjugate, quat_mul
 
-from .grasp_hammer import op3_steady_qpos_table
+from .grasp_hammer import op3_steady_table
 from .grippers import GRIPPERS, OMNIPICKER, OP3, PREGRASP_DISTANCE
 
 STATE_FIELDS = ("qpos", "qvel", "act", "ctrl", "mocap_pos", "mocap_quat", "eq_active",
@@ -36,6 +36,7 @@ def initialize_task(env):
     scene_mask = (bank["split"] == (env.cfg.split == "eval")) | (env.cfg.split == "all")
     scene_mask &= bank["hammer_model_id"] == env.cfg.hammer_model_id
     task = SimpleNamespace(bank=bank, best_candidate=best_candidate, scene_id=ids * 0, candidate_id=ids * 0,
+        env_ids=ids, place_gripper=torch.ones_like(ids, dtype=torch.bool),
         seed_pos=torch.zeros((env.num_envs, 3), device=env.device),
         seed_quat=torch.zeros((env.num_envs, 4), device=env.device),
         open_ctrl=torch.zeros(env.num_envs, device=env.device),
@@ -57,7 +58,10 @@ def initialize_task(env):
         actuator = model.actuator("gripper_gripper_actuator").id
         task.actuator_id = actuator
         task.actuator_actadr = int(model.actuator_actadr[actuator])
-        task.op3_qpos_table = torch.as_tensor(op3_steady_qpos_table(), dtype=torch.float32, device=env.device)
+        task.op3_widths, task.op3_states = (
+            torch.as_tensor(a, dtype=torch.float32, device=env.device) for a in op3_steady_table())
+        # 旧缓存的控制量来自进给末帧标定，按原始候选开度换算为当前稳态控制量。
+        bank["open_ctrl"] = op3_opening(task, bank["widths"])[0]
     joints = [model.joint(f"gripper_{name}") for name in GRIPPERS[env.cfg.gripper].joints]
     task.finger_qadr = torch.tensor([int(j.qposadr[0]) for j in joints], device=env.device)
     task.finger_vadr = torch.tensor([int(j.dofadr[0]) for j in joints], device=env.device)
@@ -105,13 +109,13 @@ def public_observation(seed_pos, seed_quat, widths, open_ctrl, *, finger_pos, fi
         target_pos, target_quat), dim=-1)
 
 
-def _op3_finger_qpos(task, open_ctrl):
-    table = task.op3_qpos_table
-    scaled = open_ctrl * (len(table) - 1)
-    lower = scaled.long()
-    upper = (lower + 1).clamp_max(len(table) - 1)
-    weight = (scaled - lower).unsqueeze(-1)
-    return table[lower] + weight * (table[upper] - table[lower])
+def op3_opening(task, width):
+    widths, states = task.op3_widths, task.op3_states
+    upper = torch.searchsorted(widths, width)
+    lower = upper - 1
+    weight = (width - widths[lower]) / (widths[upper] - widths[lower])
+    state = torch.lerp(states[lower], states[upper], weight[:, None])
+    return state[:, 0], state[:, 1:4], state[:, 4:]
 
 
 def candidate_observations(env, env_ids, candidate):
@@ -124,7 +128,7 @@ def candidate_observations(env, env_ids, candidate):
     seed_pos = object_pos + quat_apply(object_quat, bank["local_pos"][candidate])
     seed_quat = quat_mul(object_quat, bank["local_quat"][candidate])
     if env.cfg.gripper == OP3:
-        finger_pos = _op3_finger_qpos(task, bank["open_ctrl"][candidate])
+        _, _, finger_pos = op3_opening(task, bank["widths"][candidate])
         finger_vel = torch.zeros_like(finger_pos)
     else:
         finger_pos = bank["qpos"][scene[:, None], task.finger_qadr]
@@ -161,9 +165,27 @@ def _initial_observations(env, env_ids, candidate, seed_pos, seed_quat,
     return TensorDict({"privileged": privileged}, batch_size=[count])
 
 
+def place_pregrasp(env, env_ids, pregrasp, quat, fingers):
+    task, data = env.hammer, env.sim.data
+    data.mocap_pos[env_ids, task.mocap_id] = pregrasp
+    data.mocap_quat[env_ids, task.mocap_id] = quat
+    qadr, vadr = task.base_qadr, task.base_vadr
+    data.qpos[env_ids, qadr:qadr + 3] = pregrasp
+    data.qpos[env_ids, qadr + 3:qadr + 7] = quat
+    data.qvel[env_ids, vadr:vadr + 6] = 0
+    data.qpos[env_ids[:, None], task.finger_qadr] = fingers
+    if env.cfg.gripper == OP3:
+        data.qvel[env_ids[:, None], task.finger_vadr] = 0
+        data.act[env_ids, task.actuator_actadr] = task.open_ctrl[env_ids]
+        data.ctrl[env_ids, task.actuator_id] = task.open_ctrl[env_ids]
+    else:
+        scene = task.scene_id[env_ids]
+        data.qvel[env_ids[:, None], task.finger_vadr] = task.bank["qvel"][scene[:, None], task.finger_vadr]
+
+
 def bind_candidates(env, env_ids, candidate, *, place_gripper=True):
     """绑定决策前候选及完整夹爪初态，沿用场景和物理随机化参数。"""
-    task, data = env.hammer, env.sim.data
+    task = env.hammer
     obs = candidate_observations(env, env_ids, candidate)
     initial = obs["privileged"]
     seed_pos, seed_quat, pregrasp = initial[:, :3], initial[:, 3:7], initial[:, 9:12]
@@ -171,24 +193,9 @@ def bind_candidates(env, env_ids, candidate, *, place_gripper=True):
     task.seed_pos[env_ids], task.seed_quat[env_ids] = seed_pos, seed_quat
     task.open_ctrl[env_ids] = initial[:, 8]
     task.privileged[env_ids] = initial
+    task.place_gripper[env_ids] = place_gripper
     if place_gripper:
-        data.mocap_pos[env_ids, task.mocap_id] = pregrasp
-        data.mocap_quat[env_ids, task.mocap_id] = seed_quat
-        qadr, vadr = task.base_qadr, task.base_vadr
-        data.qpos[env_ids, qadr:qadr + 3] = pregrasp
-        data.qpos[env_ids, qadr + 3:qadr + 7] = seed_quat
-        data.qvel[env_ids, vadr:vadr + 6] = 0
-        if env.cfg.gripper == OP3:
-            open_ctrl = initial[:, 8]
-            data.qpos[env_ids[:, None], task.finger_qadr] = _op3_finger_qpos(task, open_ctrl)
-            data.qvel[env_ids[:, None], task.finger_vadr] = 0
-            data.act[env_ids, task.actuator_actadr] = open_ctrl
-            data.ctrl[env_ids, task.actuator_id] = open_ctrl
-        else:
-            # 保留缓存的开爪手指构型；候选开度由固定预抓段调整。
-            scene = task.scene_id[env_ids]
-            data.qpos[env_ids[:, None], task.finger_qadr] = task.bank["qpos"][scene[:, None], task.finger_qadr]
-            data.qvel[env_ids[:, None], task.finger_vadr] = task.bank["qvel"][scene[:, None], task.finger_vadr]
+        place_pregrasp(env, env_ids, pregrasp, seed_quat, initial[:, 16:16 + len(task.finger_qadr)])
     return obs
 
 
