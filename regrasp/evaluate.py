@@ -25,8 +25,10 @@ from vlm_prior_dataset.schema import STRING, array_schema, object_schema
 from vlm_reward.api_client import design
 from vlm_reward.rgbd_context import hand_image_inputs
 from .collect import FEATURE_PROMPT, FEATURE_SCHEMA, GRIPPER_IMAGE, OP3_PROFILE, PROFILE
-from .placement import approach_path, drive, geometry, move, observe, targets, transform, vlm_grip
+from .placement import AnyGraspSegfault, approach_path, drive, geometry, move, observe, targets, transform, vlm_grip
 from .ranker import extract_contact_cloud, load, pack_tool_features, predict
+
+PLACEMENT_NAMES = ("平躺", "锤头落底斜靠", "锤柄落底斜靠", "锤柄竖直朝上", "底板侧边悬挑")
 
 PLACEMENT_PROMPT = """根据深度图、scene_pointcloud 与候选中的 pc_* 纯观测点云净空摘要，结合可见支撑、柄部两侧和下方空间、夹爪进给方向、闭合包络及抬升条件，
 判断当前摆放能否支持抓取后连续敲击三次并保持。逐条匹配 retrieved_priors 的 applicability 与 limitations，
@@ -156,8 +158,7 @@ def execute(env, decision):
         env.step(torch.zeros((1, env.action_manager.total_action_dim), device=env.device))
 
 
-def metrics(env):
-    term = env.action_manager.get_term("grasp")
+def metrics(term):
     values = {name: float(value[0]) for name, value in term.values.items()}
     for i in range(3):
         values[f"hit_{i + 1}"] = int(term.strike_hits[0, i])
@@ -171,19 +172,17 @@ def direct(env, decision, log):
     log.update(action="DIRECT", end_time=float(env.sim.data.time[0]))
 
 
-def adjust(env, g, pair, log, bank, snapshot):
+def adjust(env, g, pair, log, bank, snapshot, *, anygrasp_retries=0):
     log["action"] = "MOVE"
-    status = move(env, g, pair, log)
-    log.update(move_result=status, end_time=float(env.sim.data.time[0]))
-    if status in ("placed", "trial_failed"):
-        refreshed = observe(env, bank)
-        if refreshed is not None:
-            install(env, refreshed, snapshot)
-            log["new_candidates"] = len(refreshed["scores"])
-            return refreshed, status
+    move(env, g, pair, log)
+    log.update(move_result="executed", end_time=float(env.sim.data.time[0]))
+    refreshed = observe(env, bank, anygrasp_retries=anygrasp_retries)
+    if refreshed is None:
         log["new_candidates"] = 0
-        return None, "no_candidates"
-    return None, status
+        return None
+    install(env, refreshed, snapshot)
+    log["new_candidates"] = len(refreshed["scores"])
+    return refreshed
 
 
 def episode(env, args, snapshot, bank, network, rounds):
@@ -216,13 +215,22 @@ def episode(env, args, snapshot, bank, network, rounds):
         recommendation = recommend(check)
         tool_feat = pack_tool_features(recommendation["tool_info"], aperture)
         poses, scores = predict(network, tool_feat, cloud(recommendation))
-        pair = targets(g, vlm_grip(g, decision), poses, scores, tried)[0]
+        pair = targets(g, vlm_grip(g, decision), poses, scores, tried)
         log.update(T_SO=np.linalg.solve(g.support, g.hammer).tolist(), recommendation=recommendation,
-                   predicted_T_SO=poses.tolist(), scores=scores.tolist())
+                   predicted_T_SO=poses.tolist(), scores=scores.tolist(), execution_pose=decision["execution_pose"])
+        if pair is None:
+            break
         tried.append(pair)
-        bank, reason = adjust(env, g, pair, log, bank, snapshot)
+        try:
+            bank = adjust(env, g, pair, log, bank, snapshot, anygrasp_retries=args.anygrasp_retries)
+        except AnyGraspSegfault as exc:
+            if not args.skip_anygrasp_errors:
+                raise
+            log.update(anygrasp_exit=-11, anygrasp_retries=args.anygrasp_retries)
+            print(f"[regrasp] {str(exc).splitlines()[0]}", flush=True)
+            return "anygrasp_error", len(tried)
         if bank is None:
-            return reason, len(tried)
+            return "no_candidates", len(tried)
 
     direct(env, decision, log)
     return "formal", len(tried)
@@ -234,6 +242,42 @@ def compare(path, rows):
     changes = np.array([r["task_success"] - baseline[r["scene_id"]] for r in rows])
     print(dict(failure_to_success=int((changes > 0).sum()), success_to_failure=int((changes < 0).sum()),
                success_delta_pp=100 * changes.mean()))
+
+
+def scene_summary(root, env, arrays, recorded, distance, reason):
+    source_type = int(arrays["source_type"][0])
+    return dict(scene_id=root, tool=f"hammer-{env.cfg.hammer_model_id}",
+                source_type=source_type, initial_placement=PLACEMENT_NAMES[source_type],
+                hit_count=int(recorded["hit_count"]) if recorded else None,
+                mean_force_N=recorded["mean_force"] if recorded else None,
+                grasp_to_head_distance_m=distance, reason=reason)
+
+
+def resume_prefix(path, roots, envs):
+    """Consume only a complete, ordered prefix. Never rewrite existing trace lines."""
+    rows, scene_rows = [], []
+    with path.open() as stream:
+        for line in stream:
+            if not line.endswith("\n"):
+                raise ValueError("trace 末行不完整，停止续写")
+            item = json.loads(line)
+            root, arrays = next(roots, (None, None))
+            if root is None or root != item["root_scene_id"]:
+                raise ValueError("trace 与本次评测的场景顺序不一致，停止续写")
+            env = envs[int(arrays["hammer_model_id"][0])]
+            scene_rows.append(scene_summary(root, env, arrays, item["metrics"], item.get("grasp_to_head_distance_m"),
+                                            item["reason"]))
+            if item["reason"] == "anygrasp_error":
+                continue
+            values = item["metrics"].copy()
+            if not values["hit_count"] and values["mean_force"] is None:
+                values["mean_force"] = item.get("raw_mean_force", 0.0)
+            row = dict(scene_id=root, **values)
+            if values["mean_force"] is None or (rows and row.keys() != rows[0].keys()):
+                raise ValueError("trace 指标不完整，停止续写")
+            rows.append(row)
+    print(f"[regrasp] resumed_scenes={len(scene_rows)} trace={path}", flush=True)
+    return rows, scene_rows
 
 
 def main():
@@ -248,31 +292,68 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--resume", action="store_true", help="按相同测试配置续写现有 trace，跳过已完成前缀")
+    parser.add_argument("--anygrasp-retries", type=int, default=0, help="AnyGrasp 子进程段错误时对同一帧的重试次数")
+    parser.add_argument("--skip-anygrasp-errors", action="store_true", help="重试耗尽的段错误单独记录，排除在有效指标之外")
     parser.add_argument("--max-adjustments", type=int, default=2)
     parser.add_argument("--checkpoint", type=Path, default=Path("weight/regrasp/placement.pt"))
     parser.add_argument("--direct-trace", type=Path, help="同一组根场景的直接组 trace，用于配对比较")
     args = parser.parse_args()
+    if args.anygrasp_retries < 0:
+        parser.error("--anygrasp-retries 必须非负")
     network = load(args.checkpoint) if args.max_adjustments else None
     rows = []
-    with scenes(args) as (envs, snapshot, roots), args.output.with_suffix(".trace.jsonl").open("w") as trace:
+    scene_rows = []
+    trace_path = args.output.with_suffix(".trace.jsonl")
+    if args.resume and not trace_path.is_file():
+        parser.error(f"续跑需要已有 trace 文件 {trace_path}")
+    with scenes(args) as (envs, snapshot, roots), trace_path.open("a" if args.resume else "w") as trace:
+        if args.resume:
+            rows, scene_rows = resume_prefix(trace_path, roots, envs)
         for root, arrays in roots:
             env = envs[int(arrays["hammer_model_id"][0])]
             install(env, arrays, snapshot, reset=True)
+            term = env.action_manager.get_term("grasp")
+            distance = None
+
+            def capture_grasp(grasp):
+                nonlocal distance
+                if grasp._substep == grasp.closure_end:
+                    sites = env.sim.data.site_xpos[0]
+                    center = (sites[grasp.narrow] + sites[grasp.wide]) / 2
+                    head = sites[env.sim.mj_model.site("hammer_head_center").id]
+                    distance = float((center - head).norm())
+
             rounds = []
+            term.on_physics_step = capture_grasp
             reason, count = episode(env, args, snapshot, arrays, network, rounds)
-            values = metrics(env)
+            term.on_physics_step = None
+            if reason == "anygrasp_error":
+                scene_rows.append(scene_summary(root, env, arrays, None, None, reason))
+                print(json.dumps(dict(root_scene_id=root, rounds=rounds, adjustments=count,
+                                      reason=reason, metrics=None), ensure_ascii=False), file=trace, flush=True)
+                print(f"root={root} moves={count} reason={reason} success=NA", flush=True)
+                continue
+            values = metrics(term)
             rows.append(dict(scene_id=root, **values))
             recorded = dict(values)
             if not recorded["hit_count"]:
                 recorded["mean_force"] = None
-            print(json.dumps(dict(root_scene_id=root, rounds=rounds, adjustments=count,
-                                  reason=reason, metrics=recorded), ensure_ascii=False), file=trace, flush=True)
+            scene_rows.append(scene_summary(root, env, arrays, recorded, distance, reason))
+            record = dict(root_scene_id=root, rounds=rounds, adjustments=count, reason=reason, metrics=recorded)
+            record.update(grasp_to_head_distance_m=distance, raw_mean_force=values["mean_force"])
+            print(json.dumps(record, ensure_ascii=False), file=trace, flush=True)
             print(f"root={root} moves={count} reason={reason} success={values['task_success']}", flush=True)
     mode = "placement" if args.max_adjustments else "direct"
-    summary = evaluation_summary(mode, {key: np.array([r[key] for r in rows]) for key in rows[0]})
+    summary = evaluation_summary(mode, {key: np.array([r[key] for r in rows]) for key in rows[0]}) if rows else {}
+    if args.skip_anygrasp_errors or len(rows) != len(scene_rows):
+        summary.update(valid_scenes=len(rows), anygrasp_errors=len(scene_rows) - len(rows),
+                       total_scenes=len(scene_rows),
+                       conservative_task_success_percent=100 * sum(r["task_success"] for r in rows) / len(scene_rows))
     write_evaluation_csv(args.output, [summary])
+    write_evaluation_csv(args.output.with_suffix(".scenes.csv"), scene_rows)
     print(summary)
-    if args.direct_trace:
+    if args.direct_trace and rows:
         compare(args.direct_trace, rows)
 
 

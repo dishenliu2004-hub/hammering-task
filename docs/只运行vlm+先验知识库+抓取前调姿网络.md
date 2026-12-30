@@ -1,11 +1,11 @@
 # 任务目标
 请基于 `/home/ubuntu20/CodeMujoco/hammering-task/regrasp/evaluate.py`（并参考 `/home/ubuntu20/CodeMujoco/hammering-task/regrasp/运行说明.md` 中“2. 测试流程”与“3. 调用 VLM API 训练并评测”的环境与结果说明；`regrasp/` 已按下方闭环规则完成最小源码适配，阶段 0 仅核对并汇报确认），在离线测试集上运行“VLM 摆放判断与抓姿生成同步进行 → `conditional`/`poor` 时必调用放置权重并以该 VLM 抓姿搬放调姿、循环重判 → 抓取到三击”的完整测试。本轮直接使用已训练的放置网络权重，**不运行** `regrasp.collect` 与 `regrasp.ranker`。
 
-本轮测试**不使用任何外部 VLM API**（不使用 `qwen4-max` 或 `vlm_reward/configs/` 下任何配置文件对应的远端接口），而是由你（Codex，在 `6.3 astra high` 模式下）直接作为 VLM API 的本地替代品完成全部推理。
+本轮测试**不使用任何外部 VLM API**（不使用 `qwen4-max` 或 `vlm_reward/configs/` 下任何配置文件对应的远端接口），而是由你（Codex，在 `6.3 astra ultra` 模式下）直接作为 VLM API 的本地替代品完成全部推理。
 
 固定输入数据路径：
 - **先验知识库**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/prior_dataset/omnipicker3/v1/prior_knowledge.jsonl`
-- **离线测试集源缓存**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/op3/test_v1_45_light_op3.npz`（按原始顺序评测 hammer-1、hammer-2、hammer-3 的全部 `eval` 放置场景，共 300 个）
+- **离线测试集源缓存**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/hammer_rl/op3/test_v1_45_light_op3.npz`（按原始顺序评测 hammer-1、hammer-2、hammer-3 的全部 `eval` 放置场景，共 45 个）
 - **放置网络权重**：`/home/ubuntu20/CodeMujoco/hammering-task/weight/regrasp/placement.pt`（按 OmniPicker-3 夹爪特征训练）
 - **测试夹爪**：OmniPicker-3（`--gripper omnipicker-3`；仿真场景 `assets/scenes/scene2.xml`，夹爪结构图 `data/gripper_picture/omnipicker3.png`，夹爪特性提示词 `vlm_reward/prompts/omnipicker-3_characteristics.md`）
 - **重拍运行依赖**：`weight/local_runtime`（AnyGrasp SDK 与授权）及 `weight/pretrained_weights/anygrasp/checkpoint_detection.tar`
@@ -36,7 +36,7 @@
 1. **流程执行器（Orchestrator）**：仅负责在阶段 0 确认后按本说明对 `regrasp/` 完成最小闭环适配，并严格按文档命令准备运行目录、复制测试集缓存、启动 `python -u -m regrasp.evaluate` 评估进程、跟踪 `[local-vlm]` 与 `root=... moves=... reason=... success=...` 日志及汇总终端输出。
 2. **沙箱化 VLM API（Sandboxed VLM）**：仅在 `design()` 拦截节点激活。在此状态下，你必须将自己视为一个**无状态、零项目特权背景、单请求独立的外部 VLM API**：
    - **只能依据该次 `design()` 收到的四项内存输入**进行推理：系统提示词 `prompt`、JSON 上下文 `context`（字段见上文各节点说明）、图像列表 `images`（**按 `reference_image_counts` 顺序：图像 `0` 为 `viridis` 当前深度伪彩 PNG 图，图像 `1` 为 OmniPicker-3 夹爪连杆与关节结构图，不含 RGB 图**）与 Structured Outputs `schema`。
-   - **每次请求必须由你本人（`6.3 astra high`）逐张观察该次的深度伪彩图并结合 `context` 与 `prompt` 独立完成多模态空间推理**，输出严格符合 `schema` 的单行紧凑 JSON 对象；同轮同步发起的 `placement_assessment` 与 `grasp_selection` 之间、不同场景与不同轮次之间均保持无状态隔离，`placement_assessment` 与 `grasp_selection` 不得沿用上一轮 `placement_contacts` 中的 `tool`/`scene` 坐标。
+   - **每次请求必须由你本人（`6.3 astra ultra`）逐张观察该次的深度伪彩图并结合 `context` 与 `prompt` 独立完成多模态空间推理**，输出严格符合 `schema` 的单行紧凑 JSON 对象；同轮同步发起的 `placement_assessment` 与 `grasp_selection` 之间、不同场景与不同轮次之间均保持无状态隔离，`placement_assessment` 与 `grasp_selection` 不得沿用上一轮 `placement_contacts` 中的 `tool`/`scene` 坐标。
 
 ---
 
@@ -74,7 +74,7 @@ unset OPENAI_BASE_URL OPENAI_API_KEY
 export CODEX_VLM_SOCKET="codex_regrasp_$(date +%Y%m%d_%H%M%S)_$$"
 
 vlm_test_dir="weight/hammer_rl/vlm_grasp_test/regrasp_$(date +%Y%m%d_%H%M%S)"
-vlm_test_bank="$vlm_test_dir/test_v1_300_light_op3.npz"
+vlm_test_bank="$vlm_test_dir/test_v1_45_light_op3.npz"
 mkdir -p "$vlm_test_dir"
 cp weight/hammer_rl/op3/test_v1_45_light_op3.npz "$vlm_test_bank"
 
@@ -105,9 +105,9 @@ python -u -m regrasp.evaluate \
 # 强制执行流程
 
 ### 阶段 0：读取文档、环境核查与边界确认（执行前必须输出并暂停）
-1. 读取白名单文档与接口文件，并仅检查 `weight/prior_dataset/v1/prior_knowledge.jsonl`、`weight/hammer_rl/op3/test_v1_300_light_op3.npz`、`weight/regrasp/placement.pt`、`weight/local_runtime` 与 `weight/pretrained_weights/anygrasp/checkpoint_detection.tar` 是否存在（仅检查文件存在性，严禁解包查看 `.npz` 或加载 `.pt` 内容）。
+1. 读取白名单文档与接口文件，并仅检查 `weight/prior_dataset/v1/prior_knowledge.jsonl`、`weight/hammer_rl/op3/test_v1_45_light_op3.npz`、`weight/regrasp/placement.pt`、`weight/local_runtime` 与 `weight/pretrained_weights/anygrasp/checkpoint_detection.tar` 是否存在（仅检查文件存在性，严禁解包查看 `.npz` 或加载 `.pt` 内容）。
 2. 在运行评估前，用简洁清单向我确认以下 5 项内容：
-   - 即将执行的完整测试命令与固定输出路径清单（`test_v1_300_light_op3.npz` 副本、`placement.csv`、`placement.trace.jsonl`）；
+   - 即将执行的完整测试命令与固定输出路径清单（`test_v1_45_light_op3.npz` 副本、`placement.csv`、`placement.trace.jsonl`）；
    - 上述依赖文件的存在性核查结果；
    - 三类 VLM 节点各自的触发条件、实际传入的 4 项输入结构与输出 `schema` 约束；
    - 允许读取的白名单与明确禁止触碰的文件/目录清单；
@@ -126,9 +126,9 @@ python -u -m regrasp.evaluate \
 ### 阶段 2：测试完成合规审计报告
 评估结束后，输出如下固定格式的审计记录：
 - `执行命令`：实际运行的完整命令（确认未读取 `vlm_reward/configs`，也未设置外部 API 密钥）
-- `输出目录与生成文件清单`：确认 `$vlm_test_dir` 下 `test_v1_300_light_op3.npz`、`placement.csv`、`placement.trace.jsonl` 三项输出完整且命名未改
+- `输出目录与生成文件清单`：确认 `$vlm_test_dir` 下 `test_v1_45_light_op3.npz`、`placement.csv`、`placement.trace.jsonl` 三项输出完整且命名未改
 - `VLM 逐场景推理摘要`：每个 `root_scene_id` 各轮同步生成的 `placement_suitability` 与 VLM 抓姿参考 `candidate_id`、`action`（`MOVE`/`DIRECT`）、调姿时选中的目标放置 `goal_id` 与 `move_result`、最终正式抓取 `formal_candidate_id`（如有）与结束原因 `reason`（`formal` 或 `dropped`/`unsupported`/`unstable`/`no_candidates`）
-- `合规性声明`：本次实际读取过的项目文件完整清单（证明未读取 `.npz` 真值、`$vlm_test_dir/tmp*`、`/tmp/hammer_vlm_*`、历史测试目录、`weight/regrasp/` 训练产物及先验库原始 Episode/统计文件，且未使用启发式脚本代答；注明全部 `local_*` 响应均由本地 Codex `6.3 astra high` 生成）
+- `合规性声明`：本次实际读取过的项目文件完整清单（证明未读取 `.npz` 真值、`$vlm_test_dir/tmp*`、`/tmp/hammer_vlm_*`、历史测试目录、`weight/regrasp/` 训练产物及先验库原始 Episode/统计文件，且未使用启发式脚本代答；注明全部 `local_*` 响应均由本地 Codex `6.3 astra ultra` 生成）
 - `最终离线测试指标`：`placement.csv` 中的 `task_success_percent`、`lift_success_percent`、`grasp_before_swing_percent`、`valid_strike_percent`、`mean_force_N`，以及 `placement.trace.jsonl` 中各场景的 `task_success`、`hit_count` 与三次敲击命中/冲量
 
 现在，请从**阶段 0**开始执行。

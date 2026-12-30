@@ -5,7 +5,7 @@ N 下一场景，P 上一场景，R 重放当前场景，空格暂停/继续。
 cd /home/ubuntu20/CodeMujoco/hammering-task
 conda activate hammer
 MUJOCO_GL=glfw python -m visualization.replay_regrasp \
-  --trace weight/hammer_rl/vlm_grasp_test/regrasp_20261226_115112/placement.trace.jsonl
+  --trace weight/hammer_rl/vlm_grasp_test/regrasp_20261229_183126/placement.trace.jsonl
 """
 
 import argparse
@@ -28,7 +28,7 @@ from generation.grippers import add_gripper_argument
 from generation.observations import sync_data
 from hammer_rl.env_cfg import make_env_cfg
 from regrasp.evaluate import execute, install, single_scene
-from regrasp.placement import geometry, move, observe, vlm_grip
+from regrasp.placement import geometry, move, observe, transfer_path, vlm_grip
 
 
 class _Interrupt(Exception):
@@ -63,13 +63,19 @@ def _overlay(viewer, run_name, index, total, record, hammer_id, round_id, step, 
 
 def _replay_move(env, arrays, step):
     g = geometry(env)
-    cid = step["candidate_id"]
-    # MOVE 未记录 VLM 的 execution_pose，按本轮参考候选重建抓姿。
-    mount = candidate_to_mount(arrays, cid, gripper=env.cfg.gripper)
-    grip = vlm_grip(g, dict(candidate_id=cid, execution_pose=mount))
-    pair = dict(grip=grip, goal_id=step["goal_id"], rank=step["rule_rank"],
-                release=np.asarray(step["T_SO_release"]), rest=np.asarray(step["T_SO_rest"]))
-    return move(env, g, pair, {})
+    release = np.asarray(step["T_SO_release"])
+    if "T_WG_path" in step:
+        grip = vlm_grip(g, step)
+        path = np.asarray(step["T_WG_path"])
+    else:
+        # 旧记录只有参考候选和释放目标，按原来的试提、外绕和分段下放回放。
+        cid = step["candidate_id"]
+        mount = candidate_to_mount(arrays, cid, gripper=env.cfg.gripper)
+        grip = vlm_grip(g, dict(candidate_id=cid, execution_pose=mount))
+        path = transfer_path(g, grip["path"][-1], grip["relative"], release)
+    pair = dict(grip=grip, path=path, goal_id=step["goal_id"], rank=step["rule_rank"],
+                release=release, rest=np.asarray(step["T_SO_rest"]))
+    move(env, g, pair, {})
 
 
 def _replay_direct(env, step):
@@ -209,10 +215,10 @@ def main():
                                   f"action={step['action']} reason={record['reason']} "
                                   f"success={int(record['metrics']['task_success'])}", flush=True)
                             if step["action"] == "MOVE":
-                                status = _replay_move(env, arrays, step)
+                                _replay_move(env, arrays, step)
                                 if (round_id + 1 < len(record["rounds"])
                                         and record["rounds"][round_id + 1]["action"] == "MOVE"
-                                        and status in ("placed", "trial_failed")):
+                                        and "T_WG_path" not in record["rounds"][round_id + 1]):
                                     arrays = observe(env, arrays)
                                     install(env, arrays, snapshot)
                             elif step["action"] == "DIRECT":

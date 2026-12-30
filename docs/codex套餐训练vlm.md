@@ -1,7 +1,7 @@
 # 任务目标
 请严格按照操作说明文档 `/home/ubuntu20/CodeMujoco/hammering-task/docs/VLM引导的RSI训练.md` 的完整流程，执行 VLM 引导的强化学习（RL）奖励函数自进化训练。
 
-本轮训练**不使用 `qwen4-max` 外部 API**，而是由你（Codex，在 `6.3 astra high` 模式下）直接作为 VLM API 的本地替代品，在本地完成全部 VLM 推理，并串联执行完整的训练闭环。项目中共有三类 `qwen4-max` 调用节点，均经由 `vlm_reward/api_client.py` 的 `design()` 发出：
+本轮训练**不使用 `qwen4-max` 外部 API**，而是由你（Codex，在 `6.3 astra ultra` 模式下）直接作为 VLM API 的本地替代品，在本地完成全部 VLM 推理，并串联执行完整的训练闭环。项目中共有三类 `qwen4-max` 调用节点，均经由 `vlm_reward/api_client.py` 的 `design()` 发出：
 - **初始奖励设计**（仅 1 次，`vlm_reward.reward_designer`）：输出 `grasp_guidance`、`mapping_prior` 与奖励程序；
 - **先验知识提炼**（每轮 1 次，`vlm_prior_dataset.extract`）：输出全部场景评价、知识提案与历史知识协调操作，不输出奖励；
 - **奖励反思**（每轮 1 次，`vlm_reward.reward_evolution`）：输出 `evaluation`、`update_reward` 与奖励程序。
@@ -25,7 +25,7 @@
    - 若执行器在排错时不得不查看系统报错，也必须将排查严格限制在报错堆栈指向的最小范围，且**严禁将任何 VLM 不可见的信息带入后续的奖励函数设计与进化推理中**。
 
 2. **严格锁定实验配置（严禁篡改与偷懒）**：
-   - 文档规定的**训练总轮次（由 `--total-iterations 800 --max-iterations 50` 得出共 16 轮）、每轮 PPO update 数与超参数、随机种子（文档未指定，沿用默认 42）、评估流程、输出路径与文件命名格式**，一律不得做任何修改、缩减、跳过或重定向。
+   - 文档规定的**训练总轮次（由 `--total-iterations 600 --max-iterations 50` 得出共 12 轮）、每轮 PPO update 数与超参数、随机种子（文档未指定，沿用默认 42）、评估流程、输出路径与文件命名格式**，一律不得做任何修改、缩减、跳过或重定向。
    - 不得为了加快运行而缩小步数、模拟结果（mock）或提前终止；必须完整跑完文档规定的全部轮次。
 
 3. **最小化 API 替换边界（严禁乱改项目代码）**：
@@ -53,7 +53,7 @@
 1. **【执行器模式】** 严格按文档流程执行本轮 PPO 训练，并用本轮 `model_best.pt` 完成全量采集（375 场景）与反馈评估（75 个 eval 场景）及阶段回放帧生成，输出写入文档指定路径。
 2. **【沙箱 VLM API 模式】** 本轮两个节点按代码顺序穿插在上一步中：全量采集完成后进行先验知识提炼，反馈评估完成后进行奖励反思。
    - 仅读取该节点 `design()` 实际收到的 `prompt`、`context`、`images` 与 `schema`。
-   - 基于 `6.3 astra high` 的高深度推理能力，严格按照该节点的 `schema` 返回 JSON 对象，由原 Python 流程校验并写入文档指定路径。
+   - 基于 `6.3 astra ultra` 的高深度推理能力，严格按照该节点的 `schema` 返回 JSON 对象，由原 Python 流程校验并写入文档指定路径。
 3. **【每轮合规审计日志】** 每完成一轮，必须输出如下固定格式的简短审计记录：
    - `轮次`：第 X / 总 N 轮
    - `执行命令`：实际运行的命令

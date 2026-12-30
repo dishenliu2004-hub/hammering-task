@@ -1,6 +1,8 @@
 """支架目标、抓放路径、连续夹爪控制与重拍。"""
 
+from contextlib import contextmanager
 from itertools import repeat
+import os
 from types import SimpleNamespace
 
 import mujoco
@@ -9,11 +11,10 @@ from scipy.spatial.transform import Rotation
 import torch
 
 from generation.actions import DT, interpolate_quat, sampled_progress
-from generation.hammer_generate import PLACEMENT_GAP, support_contacts
+from generation.hammer_generate import PLACEMENT_GAP
 from generation.hammer_geometry import HANDLE_COLLISION_BODY, HEAD_COLLISION_BODY, geom_ids, hammer_vertices
 from generation.observations import sync_data
-from generation.prepare import (_stable_window, bank_arrays, capture_observation, capture_scene_state,
-                                prepare_candidates)
+from generation.prepare import bank_arrays, capture_observation, capture_scene_state, prepare_candidates
 from generation.grasp_hammer import generate_grasps as generate_sdk_grasps
 from generation.resets import FINGER_GEOMS
 from visualization.camera_rgb_pointcloud import CameraRGBPointCloud
@@ -76,20 +77,30 @@ def body_pose(data, name):
     return transform(body.xpos, body.xquat)
 
 
-def support_relation(sim):
-    """有效接触矩阵，行依次是头、柄，列依次是底板、挡板。"""
-    model, contacts = sim.mj_model, sim.wp_data.contact
-    n = int(sim.wp_data.nacon.numpy()[0])
-    active = (contacts.efc_address.numpy()[:n] >= 0).any(axis=1)
-    geoms = contacts.geom.numpy()[:n][active]
-    bodies = model.geom_bodyid[geoms]
-    return np.array([[np.any((bodies == model.body(body).id) &
-                             (geoms[:, ::-1] == model.geom(f"support_L_support_{leg}_leg").id))
-                      for leg in ("short", "long")]
-                     for body in (HEAD_COLLISION_BODY, HANDLE_COLLISION_BODY)])
+class AnyGraspSegfault(RuntimeError):
+    """AnyGrasp failed to process the current frame after all retries."""
 
 
-def observe(env, source):
+@contextmanager
+def sdk_threads(retry):
+    """Limit native thread pools for the retry subprocess only."""
+    if not retry:
+        yield
+        return
+    keys = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
+    previous = {key: os.environ.get(key) for key in keys}
+    try:
+        os.environ.update(dict.fromkeys(keys, "1"))
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def observe(env, source, *, anygrasp_retries=0):
     model = env.sim.mj_model
     data = mujoco.MjData(model)
     sync_data(env, data)
@@ -97,8 +108,19 @@ def observe(env, source):
     captured, frame = capture_observation(data, CameraRGBPointCloud(model))
     sample.update(captured, source_type=source["source_type"][0], hammer_model_id=source["hammer_model_id"][0])
     gripper = env.cfg.gripper
-    grasps, _ = generate_sdk_grasps(model, data, frame, convert_first=False, apply_nms=False, allow_empty=True,
-                                    gripper=gripper)
+    # Only repeat SDK inference. The image and post-move state must stay fixed.
+    for attempt in range(anygrasp_retries + 1):
+        try:
+            with sdk_threads(attempt):
+                grasps, _ = generate_sdk_grasps(model, data, frame, convert_first=False, apply_nms=False,
+                                                allow_empty=True, gripper=gripper)
+            break
+        except RuntimeError as exc:
+            if not str(exc).startswith("AnyGrasp 推理失败（退出码 -11，"):
+                raise
+            if attempt == anygrasp_retries:
+                raise AnyGraspSegfault(str(exc)) from exc
+            print(f"[regrasp] AnyGrasp exit=-11 retry={attempt + 1}/{anygrasp_retries} same_frame", flush=True)
     if not len(grasps["scores"]):
         return None
     candidates = prepare_candidates(grasps, sample, 30, gripper=gripper)
@@ -123,10 +145,11 @@ def geometry(env):
     palm = [i for i in hand if model.geom(i).name not in contact]
     wall = model.geom("support_L_support_long_leg")
     home = model.body("gripper_mount")
+    meshes = hammer_vertices(model)
     return SimpleNamespace(model=model, data=data, hand=hand, palm=palm, head=head, handle=handle,
         obstacles=obstacles, support=support, hammer=hammer, start=transform(data.mocap_pos[0], data.mocap_quat[0]),
         home=transform(home.pos, home.quat), top=support[2, 3] + wall.pos[2] + wall.size[2],
-        vertices=np.concatenate(hammer_vertices(model)), fingers=env.hammer.finger_qadr.cpu().numpy())
+        meshes=meshes, vertices=np.concatenate(meshes), fingers=env.hammer.finger_qadr.cpu().numpy())
 
 
 def sample_path(path):
@@ -197,6 +220,7 @@ def release_pose(g, relative, release):
 
 
 def transfer_path(g, start, relative, release):
+    """旧版外绕轨迹，包含从闭合点试提和释放前减速的路点。"""
     target = release_pose(g, relative, release)
     # 先整体越过挡板，再在支架开放侧旋转，最后竖直落座。
     tool = g.vertices @ relative[:3, :3].T + relative[:3, 3]
@@ -206,7 +230,8 @@ def transfer_path(g, start, relative, release):
     outside = shifted(above, g.support[:3, 0] * (0.45 + reach -
                       np.linalg.solve(g.support, above)[0, 3]))
     rotated = shifted(target, outside[:3, 3] - target[:3, 3])
-    return [start, above, outside, rotated, shifted(target, [0, 0, height - target[2, 3]]), target]
+    return [start, shifted(start, [0, 0, 0.025]), above, outside, rotated,
+            shifted(target, [0, 0, height - target[2, 3]]), shifted(target, [0, 0, 0.025]), target]
 
 
 def retreat_path(g, pose):
@@ -215,7 +240,7 @@ def retreat_path(g, pose):
 
 def accessibility(g, local):
     """沿柄取 21 个截面，估算双指从各方向进入的比例。"""
-    handle, head = hammer_vertices(g.model)
+    handle, head = g.meshes
     x = np.linspace(head[:, 0].max(), handle[:, 0].max(), 21)
     radius = np.ptp(handle[:, 1:], axis=0) / 2
     centers = local[:3, 3] + x[:, None] * local[:3, 0]
@@ -265,6 +290,18 @@ def grasps(g, bank, candidates, temporary_ids):
     return viable
 
 
+def transfer_clearance(g, path, relative, release, retreat):
+    """搬运、松爪和撤离共用同一条规划路径。"""
+    carry = clearance(g, path, 1., carried=relative)
+    if carry < -0.001:
+        return carry
+    stationary = g.support @ release
+    opening = clearance(g, [path[-1]] * 4, np.linspace(1, 0, 4), stationary=stationary)
+    if opening < -0.001:
+        return opening
+    return min(carry, opening, clearance(g, retreat, 0., stationary=stationary))
+
+
 def moves(g, grips, poses, scores, tried):
     pairs = []
     for i, rest in enumerate(poses):
@@ -279,21 +316,15 @@ def moves(g, grips, poses, scores, tried):
         for grip in grips:
             if any(same_grip(grip, old) for old in previous):
                 continue
-            path = transfer_path(g, grip["lift"][-1], grip["relative"], release)
+            path = transfer_path(g, grip["path"][-1], grip["relative"], release)
             retreat = retreat_path(g, path[-1])
-            opening = clearance(g, [path[-1]] * 4, np.linspace(1, 0, 4), stationary=g.support @ release)
-            if opening < -0.001:
+            gap = transfer_clearance(g, path, grip["relative"], release, retreat)
+            if gap < -0.001:
                 continue
-            exit_gap = min(opening, clearance(g, retreat, 0., stationary=g.support @ release))
-            if exit_gap < -0.001:
-                continue
-            carry = clearance(g, path, 1., carried=grip["relative"])
-            if carry < -0.001:
-                continue
-            route = grip["path"] + path + retreat[1:]
+            route = grip["path"] + path[1:] + retreat[1:]
             length = sum(np.linalg.norm(b[:3, 3] - a[:3, 3]) for a, b in zip(route, route[1:]))
-            minimum = min(grip["feed"], grip["gap"], carry, exit_gap)
-            pairs.append(dict(grip=grip, goal_id=i, release=release, rest=rest,
+            minimum = min(grip["feed"], grip["gap"], gap)
+            pairs.append(dict(grip=grip, goal_id=i, release=release, rest=rest, path=path,
                               rank=(-float(scores[i]), -accessible, -minimum, grip["torque"], length)))
     return sorted(pairs, key=lambda pair: pair["rank"])
 
@@ -304,82 +335,92 @@ def vlm_grip(g, decision):
     pose = transform(mount["mount_pos"], mount["mount_quat"])
     pregrasp = transform(mount["pregrasp_pos"], mount["mount_quat"])
     return dict(candidate_id=decision["candidate_id"], path=approach_path(g.start, pregrasp) + [pose],
-                ctrl=mount["gripper_open_ctrl"], relative=np.linalg.solve(pose, g.hammer),
-                lift=[pose, shifted(pose, [0, 0, 0.025])])
+                ctrl=mount["gripper_open_ctrl"], relative=np.linalg.solve(pose, g.hammer))
+
+
+def local_poses(current, com):
+    """保持承重面，在支架系平移并绕工具质心偏航。"""
+    center = current[:3, :3] @ com + current[:3, 3]
+    for yaw in range(-20, 21, 5):
+        pose = current.copy()
+        pose[:3, :3] = Rotation.from_euler("z", yaw, degrees=True).as_matrix() @ current[:3, :3]
+        pose[:3, 3] = center - pose[:3, :3] @ com
+        if yaw:
+            yield pose
+        for axis in np.eye(3)[:2]:
+            for cm in range(1, 7):
+                yield shifted(pose, axis * (cm / 100))
+                yield shifted(pose, -axis * (cm / 100))
 
 
 def targets(g, grip, poses, scores, tried):
-    """抓姿固定时，按未尝试优先、网络置信度和柄部可达性对目标排序，不因净空跳过。"""
-    pairs = []
-    for i, rest in enumerate(poses):
-        repeated = any(d < 0.015 and a < np.deg2rad(5)
-                       for d, a in (displacement(old["rest"], rest) for old in tried))
-        pairs.append(dict(grip=grip, goal_id=i, rest=rest, release=shifted(rest, [0, 0, PLACEMENT_GAP]),
-                          rank=(int(repeated), -float(scores[i]), -float(accessibility(g, rest)))))
-    return sorted(pairs, key=lambda pair: pair["rank"])
+    """依次选贴面微调、局部短提、网络原目标和微调后的网络目标。"""
+    start, relative = grip["path"][-1], grip["relative"]
+    current = np.linalg.solve(g.support, g.hammer)
+    baseline = accessibility(g, current)
+    com = g.model.body("hammer_Object").ipos
+    radius = np.linalg.norm(g.vertices - com, axis=1).max()
+    points = np.stack((com, g.model.site("hammer_head_center").pos))
+    points = points @ relative[:3, :3].T + relative[:3, 3]
+    lifts = (0.025, 0.05, 0.08, 0.12)
 
+    def choose(options, heights):
+        routes = []
+        for i, rest, release in options:
+            access = accessibility(g, rest)
+            if i == -1 and access <= baseline:
+                continue
+            repeated = any(d < 0.015 and a < np.deg2rad(5)
+                           for d, a in (displacement(old["rest"], rest) for old in tried))
+            end = release_pose(g, relative, release)
+            samples = np.stack(list(sample_path([start, end])))
+            tracks = points @ samples[:, :3, :3].transpose(0, 2, 1) + samples[:, None, :3, 3]
+            cost = np.linalg.norm(np.diff(tracks, axis=0), axis=2).sum() + radius * displacement(start, end)[1]
+            for height in heights:
+                # 抬升和下放各让质心、锤头多走一次 height，中间段仅整体平移。
+                rank = (int(height > 0), int(repeated), float(cost + 4 * height), -float(access),
+                        -float(scores[i]) if i >= 0 else 0.)
+                delta = height * g.support[:3, 2]
+                path = [start, shifted(start, delta), shifted(end, delta), end] if height else [start, end]
+                routes.append(dict(grip=grip, goal_id=i, rest=rest, release=release, path=path, rank=rank))
+        for pair in sorted(routes, key=lambda p: p["rank"]):
+            path = pair["path"]
+            if transfer_clearance(g, path, relative, pair["release"], retreat_path(g, path[-1])) >= -0.001:
+                return pair
 
-def measured_relative(term):
-    return transform(*(v[0].cpu().numpy() for v in term._relative_pose()))
-
-
-def _transfer(env, g, pair, trace):
-    """只通过 mocap 和夹爪执行器搬放，返回实际落点的稳定状态。"""
-    term = env.action_manager.get_term("grasp")
-    grip = pair["grip"]
-    trace.update(candidate_id=grip["candidate_id"], goal_id=pair["goal_id"], rule_rank=pair["rank"],
-                 T_SO_release=pair["release"].tolist(), T_SO_rest=pair["rest"].tolist())
-    drive(env, grip["path"][1:], grip["ctrl"])
-    pose = grip["path"][-1]
-    drive(env, [pose], 1., duration=0.5)
-    z = float(env.sim.data.xpos[0, term.hammer, 2])
-    pose = grip["lift"][-1]
-    drive(env, [pose], 1., duration=0.2)
-    term._handle_contact(0)
-    rise = float(env.sim.data.xpos[0, term.hammer, 2]) - z
-    lifted = bool(term.bilateral[0]) and rise > 0.0125
-    trace.update(trial_rise=rise, bilateral=bool(term.bilateral[0]))
-    status = "trial_failed"
-    if lifted:
-        relative = measured_relative(term)
-        path = transfer_path(g, pose, relative, pair["release"])
-        trace["T_GO_trial"] = relative.tolist()
-        for pose in [*path[1:-1], shifted(path[-1], [0, 0, 0.025])]:
-            drive(env, [pose], 1., speed=0.25)
-            term._handle_contact(0)
-            if not term.bilateral[0] and not support_contacts(env.sim)[0]:
-                return "dropped"
-        # 携物旋转后重新测量指间滑移，以此时的相对位姿下放。
-        relative = measured_relative(term)
-        release = release_pose(g, relative, pair["release"])
-        trace.update(T_GO=relative.tolist(), T_WG_release=release.tolist())
-        pose = shifted(release, [0, 0, 0.005])
-        drive(env, [pose], 1., speed=0.06)
-        # 以 0.5 mm 间距经过释放位，支架开始承重即停止下探。
-        for step in range(1, 51):
-            if support_contacts(env.sim)[0]:
-                break
-            pose = shifted(release, [0, 0, 0.005 - step * 0.0005])
-            drive(env, [pose], 1., duration=DT)
-        if not support_contacts(env.sim)[0]:
-            return "unsupported"
-        status = "placed"
-    drive(env, [pose], 0., duration=0.6)
-    drive(env, retreat_path(g, pose)[1:], 0.)
-    drive(env, [g.home], 0., duration=2.)
-    sync_data(env, g.data)
-    hammer = g.data.body("hammer_Object")
-    stable = _stable_window(env.sim, hammer.xpos.copy(), hammer.xquat.copy())
-    if not support_contacts(env.sim)[0]:
-        return "dropped"
-    return status if stable else "unstable"
+    local = ((-1, pose, pose) for pose in local_poses(current, com))
+    plan = choose(local, (0., *lifts))
+    if plan:
+        return plan
+    network = [(i, p, shifted(p, [0, 0, PLACEMENT_GAP])) for i, p in enumerate(poses)]
+    adjusted = ((i, rest, shifted(release, axis * (mm / 1000))) for i, rest, release in network
+                for axis in np.eye(3)[[0, 2]] for mm in range(2, 11, 2))
+    return choose(network, lifts) or choose(adjusted, lifts)
 
 
 def move(env, g, pair, trace):
-    status = _transfer(env, g, pair, trace)
+    """按选定路点贴面微调或短提搬放，再松开撤离。"""
+    grip = pair["grip"]
+    path = pair["path"]
+    release = path[-1]
+    trace.update(candidate_id=grip["candidate_id"], goal_id=pair["goal_id"], rule_rank=pair["rank"],
+                 T_SO_release=pair["release"].tolist(), T_SO_rest=pair["rest"].tolist(),
+                 T_GO=grip["relative"].tolist(), T_WG_release=release.tolist(), T_WG_path=np.asarray(path).tolist())
+    drive(env, grip["path"][1:], grip["ctrl"])
+    drive(env, [grip["path"][-1]], 1., duration=0.5)
+    if len(path) == 2:
+        distance, angle = displacement(*path)
+        drive(env, [release], 1., duration=max(0.4, distance / 0.06, angle))
+    else:
+        height, _ = displacement(path[0], path[1])
+        drive(env, [path[1]], 1., duration=max(0.2, height / 0.25))
+        drive(env, path[2:-1], 1., speed=0.25)
+        drive(env, [release], 1., speed=0.06)
+    drive(env, [release], 0., duration=0.6)
+    drive(env, retreat_path(g, release)[1:], 0.)
+    drive(env, [g.home], 0., duration=2.)
+
     sync_data(env, g.data)
     actual = np.linalg.solve(body_pose(g.data, "support_L_support"), body_pose(g.data, "hammer_Object"))
     distance, angle = displacement(actual, pair["rest"])
-    trace.update(T_SO_actual=actual.tolist(), position_error_m=distance, angle_error_rad=angle,
-                 contacts=support_relation(env.sim).tolist())
-    return status
+    trace.update(T_SO_actual=actual.tolist(), position_error_m=distance, angle_error_rad=angle)
